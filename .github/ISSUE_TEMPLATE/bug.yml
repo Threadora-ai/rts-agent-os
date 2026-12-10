@@ -1,0 +1,32 @@
+name: Bug 反馈 / Bug Report
+description: 反馈 RTS-Agent OS v0.1 Beta 的问题、界面异常或模型兼容情况
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢体验 **RTS-Agent OS**！这是 `v0.1.0-beta.1` 公测版本，欢迎任何细节反馈或建议，无需额外门槛，直接填写下方信息即可。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 遇到了什么问题？ / What happened?
+      description: 简述问题现象、模型服务商（如 DeepSeek / 智谱 GLM / 自定义中转）及报错信息（如有）。
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      description: 你当时在做什么操作（如切换思考深度、传截图、开启红蓝审查等）？
+    validations:
+      required: false
+
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境 / Environment
+      placeholder: 例如：Windows 11 / DeepSeek-V3 / v0.1.0-beta.1
+    validations:
+      required: false

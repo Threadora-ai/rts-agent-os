@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "vision-mcp": {
+      "command": "npx",
+      "args": [
+        "@guorui99/vision-mcp"
+      ],
+      "env": {
+        "VISION_API_KEY": "${VISION_API_KEY}"
+      }
+    }
+  }
+}

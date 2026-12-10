@@ -1,0 +1,35 @@
+{
+	"name": "@rts/desktop",
+	"version": "0.1.0-beta.1",
+	"private": true,
+	"type": "module",
+	"main": "electron/main.cjs",
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"typecheck": "tsc --noEmit -p tsconfig.json",
+		"verify:phase1": "node scripts/verify-phase1.mjs",
+		"verify:campaign-ui": "node scripts/campaign-workbench-smoke.mjs",
+		"stage:beta": "node scripts/stage-beta.mjs",
+		"verify:beta-launch": "node scripts/verify-beta-launch.mjs",
+		"start": "electron ."
+	},
+	"dependencies": {
+		"@rts/kernel": "0.1.0",
+		"diff": "8.0.4",
+		"esbuild": "0.28.2",
+		"lowlight": "3.3.0",
+		"marked": "18.0.11",
+		"marked-cjk-friendly": "0.1.2",
+		"react": "19.3.0",
+		"react-dom": "19.3.0"
+	},
+	"devDependencies": {
+		"@types/node": "22.19.19",
+		"@types/react": "19.2.14",
+		"@types/react-dom": "19.2.3",
+		"electron": "45.6.1"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	}
+}
