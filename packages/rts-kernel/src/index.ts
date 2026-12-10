@@ -559,6 +559,8 @@ export function createRtsKernelRuntime(
 		coordinatorRef = coordinator;
 		const threadRuntime = new ThreadRuntime({
 			maxConcurrentSubagents: options.maxConcurrentSubagents,
+			redBlueAutoConverge: options.redBlueAutoConverge,
+			redBlueFocusAreas: options.redBlueFocusAreas,
 			defaultRedProviderId: options.defaultRedProviderId,
 			defaultRedModelId: options.defaultRedModelId,
 			defaultRedThinkingLevel: options.defaultRedThinkingLevel,

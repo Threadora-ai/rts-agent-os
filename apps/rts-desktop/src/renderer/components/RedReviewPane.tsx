@@ -3,6 +3,7 @@ import type {
 	EvidenceFocusRequest,
 	ProviderAuthStatus,
 	ProviderPreset,
+	RedAuditCategory,
 	RedBlueArenaMessage,
 	RedBlueCheckRun,
 	RedBlueCheckStatus,
@@ -24,6 +25,42 @@ const RED_QUICK_AUDIT_CHIPS = [
 	"检查按钮交互是否真实生效",
 ] as const;
 
+const RED_AUDIT_FOCUS_OPTIONS: Array<{ id: RedAuditCategory; label: string; desc: string }> = [
+	{ id: "bug", label: "漏洞与逻辑", desc: "边界条件、异步竞争、空值异常与实现缺口" },
+	{ id: "motion_physics", label: "动效与物理", desc: "原地踏步/位移脱节、关键帧中断与布局抖动" },
+	{ id: "visual_craft", label: "视觉与排版", desc: "文字裁切、窄屏溢出、字体对比度与层次" },
+	{ id: "interaction_ux", label: "交互与边界", desc: "按钮失灵、空状态/加载态缺失与反馈盲区" },
+	{ id: "architecture_perf", label: "结构与性能", desc: "重复代码、紧耦合与无谓重渲染" },
+];
+
+const CATEGORY_LABELS: Record<RedAuditCategory, string> = {
+	bug: "漏洞与逻辑",
+	motion_physics: "动效与物理",
+	visual_craft: "视觉与排版",
+	interaction_ux: "交互与边界",
+	architecture_perf: "结构与性能",
+};
+
+function inferFindingCategory(finding: VerificationFinding): RedAuditCategory {
+	if (finding.category && finding.category in CATEGORY_LABELS) {
+		return finding.category;
+	}
+	const text = `${finding.summary} ${finding.ruleId ?? ""} ${finding.filePath}`.toLowerCase();
+	if (/animation|keyframe|transform|motion|physics|动画|原地|位移|帧|物理|卡顿/.test(text)) {
+		return "motion_physics";
+	}
+	if (/overflow|truncat|font|contrast|color|svg|css|layout|裁切|窄屏|对齐|排版|字体|视觉|配色/.test(text)) {
+		return "visual_craft";
+	}
+	if (/click|button|hover|focus|toast|aria|disabled|交互|按钮|弹窗|加载|反馈|提示/.test(text)) {
+		return "interaction_ux";
+	}
+	if (/refactor|duplicate|perf|memory|complexity|冗余|重复|耦合|性能|拆分/.test(text)) {
+		return "architecture_perf";
+	}
+	return "bug";
+}
+
 interface RedReviewPaneProps {
 	state: ThreadRedBlueState;
 	liveStream?: RedBlueLiveStreamState | null;
@@ -37,6 +74,10 @@ interface RedReviewPaneProps {
 	redModelId?: string;
 	mainProviderId?: string;
 	mainModelId?: string;
+	focusAreas?: RedAuditCategory[];
+	onChangeFocusAreas?: (next: RedAuditCategory[]) => void;
+	autoConverge?: boolean;
+	onToggleAutoConverge?: (enabled: boolean) => void;
 	onChangeRedModel?: (providerId: string, modelId: string) => void;
 	onClose: () => void;
 	onRecheck: (customAuditPrompt?: string) => void;
@@ -192,6 +233,8 @@ function RedFindingCard({
 	busy,
 	blueBusy,
 	isRunning,
+	checked,
+	onToggleCheck,
 	onFixSingle,
 	onAcceptFinding,
 	onViewEvidence,
@@ -201,6 +244,8 @@ function RedFindingCard({
 	busy: boolean;
 	blueBusy: boolean;
 	isRunning: boolean;
+	checked?: boolean;
+	onToggleCheck?: (findingId: string) => void;
 	onFixSingle?: (finding: VerificationFinding) => void;
 	onAcceptFinding: (findingId: string) => void;
 	onViewEvidence: (req: EvidenceFocusRequest, triggerEl?: HTMLElement | null) => void;
@@ -209,6 +254,7 @@ function RedFindingCard({
 	const [evidenceOpen, setEvidenceOpen] = useState(false);
 	const [repairedExpanded, setRepairedExpanded] = useState(false);
 	const clearState = finding.clearanceStatus ?? (finding.status === "repaired" ? "rechecked_passed" : "open");
+	const category = inferFindingCategory(finding);
 	const quote = getFindingQuote(finding);
 	const locText =
 		finding.lineStart !== undefined
@@ -268,7 +314,17 @@ function RedFindingCard({
 			onMouseMove={handleSpotlightMove}
 		>
 			<div className="red-finding-head">
+				{finding.status === "open" && onToggleCheck && (
+					<input
+						type="checkbox"
+						className="red-finding-check"
+						aria-label={`勾选反馈条目 ${finding.summary}`}
+						checked={Boolean(checked)}
+						onChange={() => onToggleCheck(finding.findingId)}
+					/>
+				)}
 				<span className={`red-sev-badge sev-${finding.severity}`}>{formatSeverityLabel(finding.severity)}</span>
+				<span className={`red-cat-badge cat-${category}`}>{CATEGORY_LABELS[category]}</span>
 				<code className="red-finding-loc">{locText}</code>
 				<span className={`red-clear-badge clr-${clearState}`}>
 					{CLEARANCE_LABELS[clearState] ?? finding.status}
@@ -366,6 +422,10 @@ export function RedReviewPane({
 	redModelId,
 	mainProviderId,
 	mainModelId,
+	focusAreas = ["bug", "motion_physics", "visual_craft", "interaction_ux"],
+	onChangeFocusAreas,
+	autoConverge = false,
+	onToggleAutoConverge,
 	onChangeRedModel,
 	onClose,
 	onRecheck,
@@ -383,6 +443,8 @@ export function RedReviewPane({
 	const [expandedCheckId, setExpandedCheckId] = useState<string | null>(null);
 	const [timelineOpen, setTimelineOpen] = useState(false);
 	const [customAuditText, setCustomAuditText] = useState("");
+	const [selectedFindingIds, setSelectedFindingIds] = useState<Record<string, boolean>>({});
+	const [categoryFilter, setCategoryFilter] = useState<"all" | RedAuditCategory>("all");
 	const isRunning = state.status === "running" || state.checkRuns.some((c) => c.status === "running");
 
 	const redModelOptions = useMemo(() => {
@@ -437,6 +499,44 @@ export function RedReviewPane({
 		() => state.findings.filter((f) => f.severity === "P2"),
 		[state.findings],
 	);
+
+	const selectableFindings = useMemo(
+		() => [...openBlockingFindings, ...advisoryFindings.filter((f) => f.status === "open")],
+		[openBlockingFindings, advisoryFindings],
+	);
+
+	const selectedFindings = useMemo(
+		() => selectableFindings.filter((f) => Boolean(selectedFindingIds[f.findingId])),
+		[selectableFindings, selectedFindingIds],
+	);
+
+	const toggleFindingSelection = (findingId: string) => {
+		setSelectedFindingIds((prev) => ({ ...prev, [findingId]: !prev[findingId] }));
+	};
+
+	const visibleBlockingFindings = useMemo(
+		() =>
+			categoryFilter === "all"
+				? blockingFindings
+				: blockingFindings.filter((f) => inferFindingCategory(f) === categoryFilter),
+		[blockingFindings, categoryFilter],
+	);
+
+	const visibleAdvisoryFindings = useMemo(
+		() =>
+			categoryFilter === "all"
+				? advisoryFindings
+				: advisoryFindings.filter((f) => inferFindingCategory(f) === categoryFilter),
+		[advisoryFindings, categoryFilter],
+	);
+
+	const handleToggleFocusArea = (cat: RedAuditCategory) => {
+		if (!onChangeFocusAreas) return;
+		const exists = focusAreas.includes(cat);
+		if (exists && focusAreas.length <= 1) return;
+		const next = exists ? focusAreas.filter((item) => item !== cat) : [...focusAreas, cat];
+		onChangeFocusAreas(next);
+	};
 
 	const checkRunsOrdered = useMemo(() => {
 		const list = [...state.checkRuns];
@@ -535,6 +635,19 @@ export function RedReviewPane({
 							))}
 						</select>
 					)}
+					{onToggleAutoConverge && (
+						<button
+							type="button"
+							className={`session-toggle-pill red-auto-converge-btn ${autoConverge ? "is-on" : ""}`}
+							data-testid="redblue-auto-converge-toggle"
+							aria-pressed={autoConverge}
+							onClick={() => onToggleAutoConverge(!autoConverge)}
+							title="开启后若红方揪出 P0/P1 阻塞缺陷，最多自动驱动蓝方修复并复检 2 轮"
+						>
+							<span>{autoConverge ? "自动收敛 · 开" : "自动收敛"}</span>
+						</button>
+					)}
+
 					{isRunning ? (
 						<button
 							type="button"
@@ -686,6 +799,29 @@ export function RedReviewPane({
 					</div>
 				)}
 
+				{onChangeFocusAreas && (
+					<div className="red-focus-lens-bar" data-testid="redblue-focus-lenses" role="group" aria-label="红方侦探审查方向">
+						<span className="red-focus-lens-label">侦探方向</span>
+						<div className="red-focus-lens-chips">
+							{RED_AUDIT_FOCUS_OPTIONS.map((opt) => {
+								const active = focusAreas.includes(opt.id);
+								return (
+									<button
+										key={opt.id}
+										type="button"
+										className={`red-focus-lens-chip ${active ? "is-active" : ""}`}
+										aria-pressed={active}
+										title={opt.desc}
+										onClick={() => handleToggleFocusArea(opt.id)}
+									>
+										{opt.label}
+									</button>
+								);
+							})}
+						</div>
+					</div>
+				)}
+
 				{checkRunsOrdered.length > 0 && (
 					<div className="red-check-strip-wrap">
 						<div className="red-check-strip" data-testid="redblue-check-list" role="list" aria-label="检查流水灯带">
@@ -760,6 +896,34 @@ export function RedReviewPane({
 					</div>
 				)}
 
+				{(blockingFindings.length > 0 || advisoryFindings.length > 0) && (
+					<div className="red-filter-pills" role="group" aria-label="按类别筛选红方反馈">
+						<button
+							type="button"
+							className={`red-filter-pill ${categoryFilter === "all" ? "is-active" : ""}`}
+							onClick={() => setCategoryFilter("all")}
+						>
+							全部 ({blockingFindings.length + advisoryFindings.length})
+						</button>
+						{RED_AUDIT_FOCUS_OPTIONS.map((opt) => {
+							const cnt =
+								blockingFindings.filter((f) => inferFindingCategory(f) === opt.id).length +
+								advisoryFindings.filter((f) => inferFindingCategory(f) === opt.id).length;
+							if (cnt === 0) return null;
+							return (
+								<button
+									key={`flt-${opt.id}`}
+									type="button"
+									className={`red-filter-pill ${categoryFilter === opt.id ? "is-active" : ""}`}
+									onClick={() => setCategoryFilter(opt.id)}
+								>
+									{opt.label} ({cnt})
+								</button>
+							);
+						})}
+					</div>
+				)}
+
 				{blockingFindings.length > 0 && (
 					<div className="red-section">
 						<div className="red-section-head">
@@ -769,13 +933,15 @@ export function RedReviewPane({
 							{repairedCount > 0 && <span className="red-repaired-tally">已修 {repairedCount} 项</span>}
 						</div>
 						<div className="red-findings-list" data-testid="redblue-findings-list">
-							{blockingFindings.map((finding) => (
+							{visibleBlockingFindings.map((finding) => (
 								<RedFindingCard
 									key={finding.findingId}
 									finding={finding}
 									busy={busy}
 									blueBusy={blueBusy}
 									isRunning={isRunning}
+									checked={Boolean(selectedFindingIds[finding.findingId])}
+									onToggleCheck={toggleFindingSelection}
 									onFixSingle={onFixAllFindings ? (f) => onFixAllFindings([f]) : undefined}
 									onAcceptFinding={(fid) => onAcceptFindings([fid], "用户接受此项例外")}
 									onViewEvidence={onViewEvidence}
@@ -787,25 +953,52 @@ export function RedReviewPane({
 				)}
 
 				{advisoryFindings.length > 0 && (
-					<details className="redblue-advisory-box" data-testid="redblue-advisory-details">
-						<summary>次要建议项 ({advisoryFindings.length}) — 不影响正常交付</summary>
+					<details open className="redblue-advisory-box" data-testid="redblue-advisory-details">
+						<summary>侦探优化与打磨建议 ({advisoryFindings.length}) — 可勾选喂回蓝方继续提升</summary>
 						<div className="red-advisory-list">
-							{advisoryFindings.map((f) => (
-								<div key={f.findingId} className="red-advisory-row">
-									<div className="red-advisory-head">
-										<span className="red-sev-badge sev-P2">建议</span>
-										<code>{f.filePath}{f.lineStart ? `:${f.lineStart}` : ""}</code>
-										<button
-											type="button"
-											className="btn-link"
-											onClick={(e) => onViewEvidence(resolveFindingEvidenceRequest(f), e.currentTarget)}
-										>
-											看证据
-										</button>
+							{visibleAdvisoryFindings.map((f) => {
+								const cat = inferFindingCategory(f);
+								const checked = Boolean(selectedFindingIds[f.findingId]);
+								return (
+									<div key={f.findingId} className={`red-advisory-row ${checked ? "is-checked" : ""}`}>
+										<div className="red-advisory-head">
+											{f.status === "open" && (
+												<input
+													type="checkbox"
+													className="red-finding-check"
+													aria-label={`勾选优化建议 ${f.summary}`}
+													checked={checked}
+													onChange={() => toggleFindingSelection(f.findingId)}
+												/>
+											)}
+											<span className="red-sev-badge sev-P2">优化</span>
+											<span className={`red-cat-badge cat-${cat}`}>{CATEGORY_LABELS[cat]}</span>
+											<code>{f.filePath}{f.lineStart ? `:${f.lineStart}` : ""}</code>
+											<div className="red-advisory-actions">
+												<button
+													type="button"
+													className="btn-link"
+													onClick={(e) => onViewEvidence(resolveFindingEvidenceRequest(f), e.currentTarget)}
+												>
+													看证据
+												</button>
+												{f.status === "open" && onFixAllFindings && (
+													<button
+														type="button"
+														className="btn-chip-action is-primary-chip"
+														disabled={busy || blueBusy || isRunning}
+														onClick={() => onFixAllFindings([f])}
+													>
+														<SparklesIcon size={10} />
+														<span>交蓝方优化</span>
+													</button>
+												)}
+											</div>
+										</div>
+										<div className="red-advisory-text">{f.summary}</div>
 									</div>
-									<div className="red-advisory-text">{f.summary}</div>
-								</div>
-							))}
+								);
+							})}
 						</div>
 					</details>
 				)}
@@ -852,6 +1045,35 @@ export function RedReviewPane({
 					</div>
 				)}
 			</div>
+
+			{selectedFindings.length > 0 && onFixAllFindings && (
+				<div className="red-selection-bar" data-testid="redblue-selection-bar">
+					<span className="red-selection-count">已选中 {selectedFindings.length} 项（可跨漏洞与优化混合勾选）</span>
+					<div className="red-selection-actions">
+						<button
+							type="button"
+							className="btn-secondary btn-xs"
+							onClick={() => setSelectedFindingIds({})}
+						>
+							清空
+						</button>
+						<button
+							type="button"
+							className="btn-mono-primary btn-xs"
+							data-testid="redblue-send-selected-btn"
+							disabled={busy || blueBusy || isRunning}
+							onClick={() => {
+								const batch = [...selectedFindings];
+								setSelectedFindingIds({});
+								onFixAllFindings(batch);
+							}}
+						>
+							<SparklesIcon size={11} />
+							<span>将已选 {selectedFindings.length} 项反馈给蓝方修复/优化</span>
+						</button>
+					</div>
+				</div>
+			)}
 
 			<form
 				className="red-custom-audit-bar"

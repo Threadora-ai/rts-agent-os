@@ -19,6 +19,7 @@ import type {
 	ThreadRedBlueStatus,
 	ThreadTurnInput,
 } from "../contracts/types.ts";
+import { parseRedFocusAreas } from "../contracts/types.ts";
 import type { ConversationEventLog } from "../conversation-event-log.ts";
 import type { EcosystemRegistry } from "../ecosystem/ecosystem-registry.ts";
 import type { EcosystemStore } from "../ecosystem/ecosystem-store.ts";
@@ -1435,6 +1436,8 @@ export async function startControlPlaneServer(
 				}
 				const body = await readJsonBody(req);
 				const settings: Partial<RuntimeModelSettings> = {};
+				const areas = parseRedFocusAreas(body.redBlueFocusAreas);
+				if (areas) settings.redBlueFocusAreas = areas;
 				for (const key of [
 					"defaultRedProviderId",
 					"defaultRedModelId",
@@ -1446,7 +1449,7 @@ export async function startControlPlaneServer(
 				}
 				const thinking = thinkingSetting(body.defaultRedThinkingLevel);
 				if (thinking !== undefined) settings.defaultRedThinkingLevel = thinking;
-				for (const key of ["visionBridgeEnabled", "includeUserLocalEcosystem"] as const) {
+				for (const key of ["visionBridgeEnabled", "includeUserLocalEcosystem", "redBlueAutoConverge"] as const) {
 					if (typeof body[key] === "boolean") settings[key] = body[key];
 				}
 				deps.threadRuntime.updateModelSettings(settings);
@@ -1662,6 +1665,9 @@ export async function startControlPlaneServer(
 							redProviderId: nullableSetting(body.redProviderId),
 							redModelId: nullableSetting(body.redModelId),
 							redThinkingLevel: thinkingSetting(body.redThinkingLevel),
+							auditFocusAreas: parseRedFocusAreas(body.auditFocusAreas),
+							includeOptimizations:
+								typeof body.includeOptimizations === "boolean" ? body.includeOptimizations : undefined,
 							...(customAuditPrompt ? { customAuditPrompt } : {}),
 							...(enableLlmRedCritic !== undefined ? { enableLlmRedCritic } : {}),
 						});

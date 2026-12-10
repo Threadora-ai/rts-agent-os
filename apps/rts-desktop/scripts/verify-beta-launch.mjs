@@ -110,17 +110,22 @@ function copyTreeReal(srcDir, dstDir) {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const appRoot = resolve(__dirname, "..");
+const desktopPkg = JSON.parse(readFileSync(join(appRoot, "package.json"), "utf8"));
+const expectedVersion = typeof desktopPkg.version === "string" ? desktopPkg.version.trim() : "";
+if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(expectedVersion)) {
+	throw new Error(`Invalid package.json version: ${expectedVersion}`);
+}
 const suppliedStageDir = process.argv[2]?.trim();
 const stageDir = suppliedStageDir
 	? resolve(suppliedStageDir)
-	: resolve(appRoot, "dist", "beta", "RTS-Agent-OS-v0.1.0-beta.1-win-x64");
+	: resolve(appRoot, "dist", "beta", `RTS-Agent-OS-v${expectedVersion}-win-x64`);
 
 const manifestPath = join(stageDir, "release-manifest.json");
 if (!existsSync(manifestPath)) {
 	throw new Error(`release-manifest.json missing at ${manifestPath}. Run: npm run stage:beta -w @rts/desktop`);
 }
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-if (manifest.version !== "0.1.0-beta.1" || manifest.electronMajor !== 45 || manifest.kernelNodeMajor !== 24) {
+if (manifest.version !== expectedVersion || manifest.electronMajor !== 45 || manifest.kernelNodeMajor !== 24) {
 	throw new Error(`Manifest runtime identity mismatch: ${JSON.stringify(manifest)}`);
 }
 if (!manifest.commit || !manifest.artifactDigest || !Array.isArray(manifest.files)) {
@@ -185,7 +190,7 @@ if (sourceTreePattern.test(stagedLauncherText) || sourceTreePattern.test(stagedK
 
 // 2. Copy staged Beta artifact outside checkout into a path containing spaces & prepare isolated profile
 const tempBase = mkdtempSync(join(tmpdir(), "RTS Beta Launch "));
-const copiedBetaDir = join(tempBase, "RTS Agent OS v0.1.0-beta.1");
+const copiedBetaDir = join(tempBase, `RTS Agent OS v${expectedVersion}`);
 const copiedLauncher = join(copiedBetaDir, "Start-RTS-Agent-OS.cmd");
 const dataDir = join(tempBase, "Fresh Data Dir");
 const userDataDir = join(tempBase, "Fresh User Profile");
@@ -355,17 +360,17 @@ try {
 	`);
 
 	if (
-		appInfo1.version !== "0.1.0-beta.1" ||
+		appInfo1.version !== expectedVersion ||
 		appInfo1.packaged !== true ||
 		appInfo1.electronMajor !== 45 ||
 		appInfo1.kernelNodeMajor !== 24 ||
 		appInfo1.commit !== manifest.commit ||
-		health1.version !== "0.1.0-beta.1" ||
+		health1.version !== expectedVersion ||
 		health1.packaged !== true ||
 		health1.electronMajor !== 45 ||
 		health1.kernelNodeMajor !== 24 ||
 		health1.commit !== manifest.commit ||
-		badge1 !== "v0.1.0-beta.1" ||
+		badge1 !== `v${expectedVersion}` ||
 		!onboarding1?.visible
 	) {
 		throw new Error(
@@ -387,7 +392,7 @@ try {
 		() => launch1.cdp.eval("return document.querySelector('[data-testid=\"about-app-version\"]')?.innerText || '';"),
 		"About version display",
 	);
-	if (!aboutVersion1.includes("v0.1.0-beta.1")) {
+	if (!aboutVersion1.includes(`v${expectedVersion}`)) {
 		throw new Error(`About tab version mismatch: ${aboutVersion1}`);
 	}
 
@@ -457,11 +462,11 @@ try {
 		};
 	`);
 	if (
-		health2.version !== "0.1.0-beta.1" ||
+		health2.version !== expectedVersion ||
 		health2.kernelNodeMajor !== 24 ||
 		!persistedState.workspaces.some((w) => w.workspaceId === mountedWsId) ||
 		!persistedState.bundles.some((b) => b.name === "beta-smoke-plugin") ||
-		persistedState.badge !== "v0.1.0-beta.1"
+		persistedState.badge !== `v${expectedVersion}`
 	) {
 		throw new Error(`Restart persistence mismatch: health2=${JSON.stringify(health2)} persisted=${JSON.stringify(persistedState)}`);
 	}

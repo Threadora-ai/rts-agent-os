@@ -566,6 +566,8 @@ app.whenReady().then(async () => {
 			defaultRedProviderId: bootPrefs.defaultRedProviderId || null,
 			defaultRedModelId: bootPrefs.defaultRedModelId || null,
 			defaultRedThinkingLevel: bootPrefs.defaultRedThinkingLevel,
+			redBlueAutoConverge: Boolean(bootPrefs.redBlueAutoConverge),
+			redBlueFocusAreas: bootPrefs.redBlueFocusAreas,
 		};
 		if (typeof bootPrefs.maxConcurrentSubagents === "number") {
 			bootRuntimePayload.maxConcurrentSubagents = bootPrefs.maxConcurrentSubagents;
@@ -679,6 +681,12 @@ app.whenReady().then(async () => {
 				}
 				if ("includeUserLocalEcosystem" in patch) {
 					runtimeSyncPayload.includeUserLocalEcosystem = saved.includeUserLocalEcosystem;
+				}
+				if ("redBlueAutoConverge" in patch) {
+					runtimeSyncPayload.redBlueAutoConverge = saved.redBlueAutoConverge;
+				}
+				if ("redBlueFocusAreas" in patch) {
+					runtimeSyncPayload.redBlueFocusAreas = saved.redBlueFocusAreas;
 				}
 			}
 			if (Object.keys(runtimeSyncPayload).length > 0) {

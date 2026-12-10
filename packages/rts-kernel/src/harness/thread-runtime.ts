@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	type Api,
@@ -22,6 +23,7 @@ import {
 import { type Static, Type } from "typebox";
 import { BarracksRegistry, createDefaultSquadPreset } from "../barracks/registry.ts";
 import {
+	DEFAULT_RED_FOCUS_AREAS,
 	type DiffEvidenceRef,
 	type EcosystemManifest,
 	type EcosystemSettingsRoots,
@@ -59,6 +61,7 @@ import {
 	type ThreadQuestionAnswerInput,
 	type ThreadQuestionCard,
 	type ThreadRecord,
+	type ThreadRedBlueStartInput,
 	type ThreadRedBlueState,
 	type ThreadRedBlueStatus,
 	type ThreadSnapshot,
@@ -77,6 +80,7 @@ import {
 	type TurnRewindPreview,
 	type TurnRewindResult,
 	UNBOUND_WORKSPACE_ID,
+	type UsageBucket,
 	type VerificationFinding,
 	type WorkspaceMountRecord,
 	type WorkspaceSandboxMode,
@@ -272,6 +276,20 @@ interface ActiveSessionEntry {
 			reject: (err: Error) => void;
 		}
 	>;
+}
+
+const PROMPT_RETRY_DELAYS_MS = [1200, 3000] as const;
+
+function isTransientPromptError(message: string): boolean {
+	if (
+		/\b(?:400|401|403)\b|bad request|unauthori[sz]ed|forbidden|invalid.api.key|context.{0,20}(?:overflow|length|window)|prompt.{0,12}too long|(?:image|vision).{0,30}(?:unsupported|not supported)|(?:does not support|unsupported).{0,30}(?:image|vision)/i.test(
+			message,
+		)
+	)
+		return false;
+	return /\b(?:429|502|503|504)\b|rate.?limit|too many requests|overloaded|server is busy|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|terminated|premature close|fetch failed|unexpected end|stream.{0,25}(?:truncated|ended without|ended before|disconnected|closed before|closed unexpectedly)/i.test(
+		message,
+	);
 }
 
 interface ActiveLifecycleHandle {
@@ -756,6 +774,8 @@ export class ThreadRuntime {
 		this.maxConcurrentSubagents = Math.min(6, Math.max(1, Math.round(deps.maxConcurrentSubagents ?? 3)));
 		this.interactionStyle = normalizeInteractionStyle(deps.interactionStyle);
 		this.modelSettings = {
+			redBlueAutoConverge: deps.redBlueAutoConverge ?? false,
+			redBlueFocusAreas: [...(deps.redBlueFocusAreas ?? DEFAULT_RED_FOCUS_AREAS)],
 			defaultRedProviderId: deps.defaultRedProviderId ?? null,
 			defaultRedModelId: deps.defaultRedModelId ?? null,
 			defaultRedThinkingLevel: deps.defaultRedThinkingLevel ?? null,
@@ -933,7 +953,8 @@ export class ThreadRuntime {
 					}
 					const stats = extractAssistantCacheStats(msg, prevPromptTokens);
 					prevPromptTokens = stats.inputTokens + stats.cacheReadTokens + stats.cacheWriteTokens;
-					totalTokens += stats.inputTokens + stats.cacheReadTokens + stats.cacheWriteTokens + stats.outputTokens;
+					assignment.onUsage?.(stats);
+					totalTokens += stats.totalTokens;
 					totalCostUsd += stats.costUsd;
 				}
 			}
@@ -1652,6 +1673,7 @@ export class ThreadRuntime {
 							: "passed";
 		return {
 			conversationId: threadId,
+			autoConvergeMaxRounds: this.modelSettings.redBlueAutoConverge ? 2 : 0,
 			criticProviderId: thread.criticProviderId ?? critic.providerId,
 			criticModelId: thread.criticModelId ?? critic.modelId,
 			enabled: Boolean(thread.redBlueEnabled),
@@ -1709,14 +1731,7 @@ export class ThreadRuntime {
 
 	triggerThreadRedBlueReview(
 		threadId: string,
-		opts?: RedCriticOverrides & {
-			trigger?: "auto" | "manual" | "recheck";
-			turnId?: string;
-			changedPaths?: readonly string[];
-			goal?: string;
-			customAuditPrompt?: string;
-			enableLlmRedCritic?: boolean;
-		},
+		opts?: ThreadRedBlueStartInput,
 	): { started: boolean; redBlue: ThreadRedBlueState; done?: Promise<ThreadRedBlueState> } {
 		if (this.shuttingDown) {
 			throw new ThreadBusyError("ThreadRuntime is shutting down");
@@ -1740,7 +1755,10 @@ export class ThreadRuntime {
 			return { started: false, redBlue: waitingState };
 		}
 
-		const done = this.startThreadRedBlueReview(threadId, opts);
+		const done =
+			opts?.trigger === "recheck"
+				? this.recheckThreadRedBlue(threadId, opts)
+				: this.startThreadRedBlueReview(threadId, opts);
 		return {
 			started: true,
 			redBlue: this.buildRedBlueState(threadId),
@@ -1748,17 +1766,11 @@ export class ThreadRuntime {
 		};
 	}
 
-	async startThreadRedBlueReview(
-		threadId: string,
-		opts?: RedCriticOverrides & {
-			trigger?: "auto" | "manual" | "recheck";
-			turnId?: string;
-			changedPaths?: readonly string[];
-			goal?: string;
-			customAuditPrompt?: string;
-			enableLlmRedCritic?: boolean;
-		},
-	): Promise<ThreadRedBlueState> {
+	recheckThreadRedBlue(threadId: string, opts?: ThreadRedBlueStartInput): Promise<ThreadRedBlueState> {
+		return this.startThreadRedBlueReview(threadId, { ...opts, trigger: "recheck" });
+	}
+
+	async startThreadRedBlueReview(threadId: string, opts?: ThreadRedBlueStartInput): Promise<ThreadRedBlueState> {
 		if (this.shuttingDown) {
 			throw new ThreadBusyError("ThreadRuntime is shutting down");
 		}
@@ -1837,6 +1849,7 @@ export class ThreadRuntime {
 					: undefined;
 
 			const callbacks: RedBlueVerifyCallbacks = {
+				onCriticUsage: (delta) => this.recordSecondaryUsage(threadId, "redCritic", delta),
 				onStreamDelta: (delta) => this.emit(threadId, "thread.redblue.delta", { delta }),
 				onCheckRun: (run) => {
 					const saved = this.deps.store.upsertRedBlueCheckRun(run);
@@ -1855,6 +1868,8 @@ export class ThreadRuntime {
 			const verifyRes = await this.redBlueArena.verifyDirectory({
 				reviewRunId,
 				customAuditPrompt,
+				auditFocusAreas: opts?.auditFocusAreas ?? this.modelSettings.redBlueFocusAreas,
+				includeOptimizations: opts?.includeOptimizations ?? true,
 				conversationId: threadId,
 				workspaceDir: thread.workingDir,
 				verifyRoot: this.verifyRoot,
@@ -2946,27 +2961,10 @@ export class ThreadRuntime {
 					},
 				});
 
-				// Aggregate parallel sub-worker usage into the parent thread without counting an extra user turn.
-				const currentThread = this.deps.store.getThread(threadId);
-				if (currentThread && activeGen !== undefined && result.usage.totalTokens > 0) {
-					const mergedUsage = this.accumulateThreadUsage(currentThread.usage, {
-						inputTokens: result.usage.inputTokens,
-						cacheReadTokens: result.usage.cacheReadTokens,
-						cacheWriteTokens: result.usage.cacheWriteTokens,
-						outputTokens: result.usage.outputTokens,
-						totalTokens: result.usage.totalTokens,
-						cacheHitPct: result.usage.cacheHitPct,
-						costUsd: result.usage.totalCostUsd,
-						missedTokens: 0,
-						missedCostUsd: 0,
-					});
-					const updatedOk = this.deps.store.updateOwnedThread(threadId, this.runtimeOwnerId, activeGen, {
-						usage: mergedUsage,
-					});
-					if (updatedOk) {
-						this.emit(threadId, "thread.usage", { usage: mergedUsage });
-					}
-				}
+				this.recordSecondaryUsage(threadId, "subagents", {
+					...result.usage,
+					costUsd: result.usage.totalCostUsd,
+				});
 
 				let mergedPaths: string[] = [];
 				let mergeError: string | undefined;
@@ -3190,6 +3188,7 @@ export class ThreadRuntime {
 								}
 								const s = extractAssistantCacheStats(msg, prevChildPromptTokens);
 								prevChildPromptTokens = s.inputTokens + s.cacheReadTokens + s.cacheWriteTokens;
+								this.recordSecondaryUsage(threadId, "subagents", s);
 								childUsageTotals.inputTokens += s.inputTokens;
 								childUsageTotals.cacheReadTokens += s.cacheReadTokens;
 								childUsageTotals.cacheWriteTokens += s.cacheWriteTokens;
@@ -3203,32 +3202,6 @@ export class ThreadRuntime {
 						const childUserPrompt = `Specialist Role: ${params.role}\nWorking Directory: ${liveThread.workingDir}\n\nTask Objective:\n${params.objective}`;
 						await session.prompt(childUserPrompt);
 						const finalText = session.getLastAssistantText() ?? (childPromptError || "Subagent completed.");
-
-						const latestThread = this.deps.store.getThread(threadId);
-						const activeGen = this.liveSessions.get(threadId)?.activeOwnerGeneration;
-						if (latestThread && activeGen !== undefined) {
-							const merged = this.accumulateThreadUsage(latestThread.usage, {
-								inputTokens: childUsageTotals.inputTokens,
-								cacheReadTokens: childUsageTotals.cacheReadTokens,
-								cacheWriteTokens: childUsageTotals.cacheWriteTokens,
-								outputTokens: childUsageTotals.outputTokens,
-								totalTokens:
-									childUsageTotals.inputTokens +
-									childUsageTotals.cacheReadTokens +
-									childUsageTotals.cacheWriteTokens +
-									childUsageTotals.outputTokens,
-								cacheHitPct: 0,
-								costUsd: childUsageTotals.costUsd,
-								missedTokens: 0,
-								missedCostUsd: 0,
-							});
-							const updatedOk = this.deps.store.updateOwnedThread(threadId, this.runtimeOwnerId, activeGen, {
-								usage: merged,
-							});
-							if (updatedOk) {
-								this.emit(threadId, "thread.usage", { usage: merged });
-							}
-						}
 
 						const totalPrompt =
 							childUsageTotals.inputTokens +
@@ -3296,28 +3269,68 @@ export class ThreadRuntime {
 		};
 	}
 
+	private recordSecondaryUsage(
+		threadId: string,
+		bucket: "subagents" | "redCritic" | "visionBridge",
+		delta: UsageBucket,
+	): void {
+		if (!delta.totalTokens && !delta.costUsd) return;
+		// Reviews can finish while a main turn owns the thread. Merge under the event log's SQLite transaction.
+		this.eventLog.commitAndPublish((append) => {
+			const thread = this.deps.store.getThread(threadId);
+			if (!thread) return;
+			const usage = this.accumulateThreadUsage(thread.usage, delta, false, bucket);
+			this.deps.store.saveThreadUsage(threadId, usage);
+			append(threadId, "thread.usage", { usage });
+		});
+	}
+
 	private accumulateThreadUsage(
 		current: ThreadUsageSummary,
-		delta: {
-			inputTokens: number;
-			cacheReadTokens: number;
-			cacheWriteTokens: number;
-			outputTokens: number;
-			totalTokens: number;
-			cacheHitPct: number;
-			costUsd: number;
-			missedTokens: number;
-			missedCostUsd: number;
+		delta: UsageBucket & {
+			missedTokens?: number;
+			missedCostUsd?: number;
 			durationMs?: number;
 			generationMs?: number;
 		},
 		incrementTurn = false,
+		bucket: keyof NonNullable<ThreadUsageSummary["usageBreakdown"]> = incrementTurn ? "main" : "subagents",
 	): ThreadUsageSummary {
+		const empty: UsageBucket = {
+			inputTokens: 0,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			outputTokens: 0,
+			totalTokens: 0,
+			costUsd: 0,
+		};
+		// Old receipts have only a thread total. Preserve that opening balance in the main bucket.
+		const breakdown = current.usageBreakdown ?? {
+			main: {
+				inputTokens: current.inputTokens,
+				cacheReadTokens: current.cacheReadTokens,
+				cacheWriteTokens: current.cacheWriteTokens,
+				outputTokens: current.outputTokens,
+				totalTokens: current.totalTokens,
+				costUsd: current.totalCostUsd,
+			},
+			subagents: empty,
+			redCritic: empty,
+			visionBridge: empty,
+		};
+		const previous = breakdown[bucket];
+		const next: UsageBucket = {
+			inputTokens: previous.inputTokens + delta.inputTokens,
+			cacheReadTokens: previous.cacheReadTokens + delta.cacheReadTokens,
+			cacheWriteTokens: previous.cacheWriteTokens + delta.cacheWriteTokens,
+			outputTokens: previous.outputTokens + delta.outputTokens,
+			totalTokens: previous.totalTokens + delta.totalTokens,
+			costUsd: Number((previous.costUsd + delta.costUsd).toFixed(6)),
+		};
 		const inputTokens = current.inputTokens + delta.inputTokens;
 		const cacheReadTokens = current.cacheReadTokens + delta.cacheReadTokens;
 		const cacheWriteTokens = current.cacheWriteTokens + delta.cacheWriteTokens;
 		const outputTokens = current.outputTokens + delta.outputTokens;
-		const totalPrompt = inputTokens + cacheReadTokens + cacheWriteTokens;
 		const cacheHitPct = computeCacheHitPct(inputTokens, cacheReadTokens, cacheWriteTokens);
 		const totalDurationMs = (current.totalDurationMs ?? 0) + Math.max(0, Math.round(delta.durationMs ?? 0));
 		const genDelta =
@@ -3334,10 +3347,11 @@ export class ThreadRuntime {
 			cacheReadTokens,
 			cacheWriteTokens,
 			outputTokens,
-			totalTokens: totalPrompt + outputTokens,
+			totalTokens: current.totalTokens + delta.totalTokens,
+			usageBreakdown: { ...breakdown, [bucket]: next },
 			cacheHitPct,
-			cacheMissedTokens: current.cacheMissedTokens + delta.missedTokens,
-			cacheMissedCostUsd: Number((current.cacheMissedCostUsd + delta.missedCostUsd).toFixed(6)),
+			cacheMissedTokens: current.cacheMissedTokens + (delta.missedTokens ?? 0),
+			cacheMissedCostUsd: Number((current.cacheMissedCostUsd + (delta.missedCostUsd ?? 0)).toFixed(6)),
 			totalCostUsd: Number((current.totalCostUsd + delta.costUsd).toFixed(6)),
 			totalDurationMs,
 			totalGenerationMs,
@@ -3510,6 +3524,7 @@ export class ThreadRuntime {
 					() =>
 						resolveVisionBridgeTarget(this.modelSettings, this.deps.keyStore) ??
 						(cap.supportsImages ? { providerId: thread.mainProviderId, modelId: thread.mainModelId } : undefined),
+					(delta) => this.recordSecondaryUsage(thread.threadId, "visionBridge", delta),
 				),
 			);
 		if (allowPatchTool) {
@@ -3533,6 +3548,7 @@ export class ThreadRuntime {
 
 		const settingsManager = SettingsManager.inMemory({
 			compaction: { enabled: true },
+			retry: { enabled: false, provider: { maxRetries: 0 } },
 		});
 
 		const pendingApprovalWaiters = new Map<
@@ -4251,6 +4267,7 @@ export class ThreadRuntime {
 			question,
 			this.agentDir,
 			signal,
+			(delta) => this.recordSecondaryUsage(thread.threadId, "visionBridge", delta),
 		);
 		const model = (bridge.providerId + "/" + bridge.modelId)
 			.replaceAll("&", "&amp;")
@@ -4821,6 +4838,8 @@ export class ThreadRuntime {
 		const threadId = thread.threadId;
 		let sawError: string | undefined;
 		let wasAborted = false;
+		let toolStarted = false;
+		let providerError: string | undefined;
 		const deltaStates = new Map<
 			string,
 			{
@@ -4948,6 +4967,7 @@ export class ThreadRuntime {
 						});
 					}
 				} else if (evt.type === "tool_execution_start") {
+					toolStarted = true;
 					activeToolsCount += 1;
 					deltaStates.set(evt.toolCallId, {
 						seq: 0,
@@ -5078,7 +5098,8 @@ export class ThreadRuntime {
 					if (msg?.role === "assistant") {
 						const aMsg = msg as AssistantMessage;
 						if (aMsg.stopReason === "error" && aMsg.errorMessage) {
-							sawError = aMsg.errorMessage;
+							providerError = aMsg.errorMessage;
+							sawError = providerError;
 						}
 						if (aMsg.stopReason === "aborted") {
 							wasAborted = true;
@@ -5224,7 +5245,46 @@ export class ThreadRuntime {
 				this.emit(threadId, "thread.checkpoint.updated", {
 					checkpoint: this.deps.store.toPublicTurnCheckpoint(begun),
 				});
-				await session.prompt(promptEnvelope, images && images.length > 0 ? { images } : undefined);
+				const signal = handle.abortController.signal;
+				for (let attempt = 0; ; attempt++) {
+					signal.throwIfAborted();
+					const parent = session.sessionManager.getLeafId();
+					providerError = undefined;
+					try {
+						await session.prompt(promptEnvelope, images?.length ? { images } : undefined);
+					} catch (error) {
+						providerError = error instanceof Error ? error.message : String(error);
+						sawError = providerError;
+					}
+					if (
+						!providerError ||
+						providerError !== sawError ||
+						!isTransientPromptError(providerError) ||
+						attempt >= PROMPT_RETRY_DELAYS_MS.length ||
+						toolStarted ||
+						wasAborted ||
+						signal.aborted
+					)
+						break;
+					const branch = session.sessionManager.getBranch();
+					const start = parent ? branch.findIndex((node) => node.id === parent) + 1 : 0;
+					const users = branch
+						.slice(start)
+						.filter((node) => node.type === "message" && node.message.role === "user");
+					// A steered turn cannot safely be reconstructed from the original envelope alone.
+					if (users.length > 1) break;
+					this.emit(threadId, "thread.turn.narration", {
+						threadId,
+						turnId: runId,
+						attempt: attempt + 1,
+						text: `模型接口限流或网络波动，正在自动退避重连（第 ${attempt + 1}/2 次）…`,
+					});
+					await delay(PROMPT_RETRY_DELAYS_MS[attempt], undefined, { signal });
+					if (session.sessionManager.getLeafId() !== (branch.at(-1)?.id ?? null)) break;
+					if (users[0] && (await session.navigateTree(users[0].id, { summarize: false })).cancelled) break;
+					sawError = undefined;
+					lastNonEmptyAssistantText = "";
+				}
 			} catch (error) {
 				sawError = error instanceof Error ? error.message : String(error);
 			}

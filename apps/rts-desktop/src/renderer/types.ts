@@ -96,7 +96,7 @@ import type {
 	ThreadStreamFrame,
 	ThreadToolCallRecord,
 	ThreadToolDeltaPayload,
-	ThreadUsageSummary,
+	ThreadUsageSummary as KernelThreadUsageSummary,
 	TurnCheckpoint,
 	TurnDeliveryCheckRecord,
 	TurnDeliveryFileRecord,
@@ -108,7 +108,7 @@ import type {
 	TurnRewindPreview,
 	TurnRewindResult,
 	UNBOUND_WORKSPACE_ID as KernelUnboundWorkspaceId,
-	VerificationFinding,
+	VerificationFinding as KernelVerificationFinding,
 	WorkspaceMountRecord,
 	WorkspaceSandboxMode,
 } from "@rts/kernel";
@@ -209,7 +209,6 @@ export type {
 	ThreadStreamFrame,
 	ThreadToolCallRecord,
 	ThreadToolDeltaPayload,
-	ThreadUsageSummary,
 	TurnCheckpoint,
 	TurnDeliveryCheckRecord,
 	TurnDeliveryFileRecord,
@@ -219,10 +218,41 @@ export type {
 	TurnRewindFilePreview,
 	TurnRewindPreview,
 	TurnRewindResult,
-	VerificationFinding,
 	WorkspaceMountRecord,
 	WorkspaceSandboxMode,
 };
+
+export type ProseFontPreset = "modern" | "editorial" | "compact";
+
+export type RedAuditCategory =
+	| "bug"
+	| "motion_physics"
+	| "visual_craft"
+	| "interaction_ux"
+	| "architecture_perf";
+
+export interface UsageBucket {
+	inputTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	outputTokens: number;
+	totalTokens: number;
+	costUsd: number;
+}
+
+export interface ThreadUsageSummary extends KernelThreadUsageSummary {
+	usageBreakdown?: {
+		main: UsageBucket;
+		subagents: UsageBucket;
+		redCritic: UsageBucket;
+		visionBridge: UsageBucket;
+	};
+	estimatedCostCny?: number;
+}
+
+export interface VerificationFinding extends KernelVerificationFinding {
+	category?: RedAuditCategory;
+}
 
 export interface RuntimeSettingsSnapshot {
 	maxConcurrentSubagents: number;
@@ -235,6 +265,8 @@ export interface RuntimeSettingsSnapshot {
 	defaultRedProviderId?: string | null;
 	defaultRedModelId?: string | null;
 	defaultRedThinkingLevel?: ThinkingLevel | null;
+	redBlueAutoConverge?: boolean;
+	redBlueFocusAreas?: RedAuditCategory[];
 }
 
 export interface ThreadModelCapabilities extends KernelThreadModelCapabilities {
@@ -242,10 +274,13 @@ export interface ThreadModelCapabilities extends KernelThreadModelCapabilities {
 	visionBridgeModel?: string;
 }
 
-export interface ThreadRedBlueState extends KernelThreadRedBlueState {
+export interface ThreadRedBlueState extends Omit<KernelThreadRedBlueState, "findings"> {
 	criticProviderId?: string;
 	criticModelId?: string;
 	redThinkingLevel?: ThinkingLevel | null;
+	autoConvergeRound?: number;
+	autoConvergeMaxRounds?: number;
+	findings: VerificationFinding[];
 }
 
 export interface ThreadRecord extends KernelThreadRecord {
@@ -389,6 +424,7 @@ export type PreferenceMutationOp =
 export interface DesktopPreferences {
 	prefsVersion?: number;
 	theme: "dark" | "light";
+	proseFontPreset?: ProseFontPreset;
 	density: UiDensity;
 	sendKeyMode: SendKeyMode;
 	showTurnMetrics: boolean;
@@ -405,6 +441,8 @@ export interface DesktopPreferences {
 	defaultRedProviderId?: string;
 	defaultRedModelId?: string;
 	defaultRedThinkingLevel?: ThinkingLevel;
+	redBlueAutoConverge?: boolean;
+	redBlueFocusAreas?: RedAuditCategory[];
 	visionBridgeEnabled?: boolean;
 	visionProviderId?: string;
 	visionModelId?: string;

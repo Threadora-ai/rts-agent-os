@@ -656,6 +656,11 @@ export function Composer({
 				onDragLeave={handleDragLeave}
 				onDrop={handleDrop}
 			>
+				{isDragOver && (
+					<div className="composer-drop-veil" aria-hidden="true">
+						<span>松开即可附加图片到当前对话（支持最多 4 张）</span>
+					</div>
+				)}
 				{slashMenuOpen && (
 					<div className="slash-menu" data-testid="slash-command-menu" role="listbox" aria-label="快捷指令">
 						<div className="slash-menu-head">快捷指令 · 输入 / 随时呼出</div>

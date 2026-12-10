@@ -233,8 +233,9 @@ const DEFAULT_PROJECT_CATEGORIES = ["代码仓库", "本地目录", "实验项�
 
 function buildPreferenceDefaults() {
 	return {
-		prefsVersion: 4,
+		prefsVersion: 5,
 		theme: "dark",
+		proseFontPreset: "modern",
 		density: "comfortable",
 		sendKeyMode: "enter",
 		showTurnMetrics: true,
@@ -251,6 +252,8 @@ function buildPreferenceDefaults() {
 		defaultRedProviderId: "",
 		defaultRedModelId: "",
 		defaultRedThinkingLevel: "low",
+		redBlueAutoConverge: false,
+		redBlueFocusAreas: ["bug", "motion_physics", "visual_craft", "interaction_ux"],
 		visionBridgeEnabled: true,
 		visionProviderId: "",
 		visionModelId: "",
@@ -268,6 +271,14 @@ function buildPreferenceDefaults() {
 const VALID_STRATEGIES = new Set(["auto", "only", "ultra"]);
 const VALID_PERMISSIONS = new Set(["none", "read-only", "write-only", "read-write", "full-access"]);
 const VALID_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+const VALID_PROSE_FONTS = new Set(["modern", "editorial", "compact"]);
+const VALID_RED_FOCUS_AREAS = new Set([
+	"bug",
+	"motion_physics",
+	"visual_craft",
+	"interaction_ux",
+	"architecture_perf",
+]);
 
 function pickNonEmptyString(val, fallback) {
 	return typeof val === "string" && val.trim() ? val.trim() : fallback;
@@ -314,9 +325,20 @@ function sanitizePreferences(raw) {
 		? Math.min(6, Math.max(1, Math.round(rawConc)))
 		: defaults.maxConcurrentSubagents;
 
+	const redBlueFocusAreas = Array.isArray(src.redBlueFocusAreas)
+		? Array.from(
+				new Set(
+					src.redBlueFocusAreas.filter((item) => typeof item === "string" && VALID_RED_FOCUS_AREAS.has(item)),
+				),
+			)
+		: [...defaults.redBlueFocusAreas];
+
 	return {
-		prefsVersion: 4,
+		prefsVersion: 5,
 		theme: src.theme === "light" ? "light" : "dark",
+		proseFontPreset: VALID_PROSE_FONTS.has(src.proseFontPreset)
+			? src.proseFontPreset
+			: defaults.proseFontPreset,
 		density: src.density === "compact" ? "compact" : "comfortable",
 		sendKeyMode: src.sendKeyMode === "ctrl-enter" ? "ctrl-enter" : "enter",
 		showTurnMetrics: typeof src.showTurnMetrics === "boolean" ? src.showTurnMetrics : defaults.showTurnMetrics,
@@ -358,6 +380,9 @@ function sanitizePreferences(raw) {
 			? { lastUsedModelId: src.lastUsedModelId.trim() }
 			: {}),
 		redBlueEnabled: typeof src.redBlueEnabled === "boolean" ? src.redBlueEnabled : false,
+		redBlueAutoConverge:
+			typeof src.redBlueAutoConverge === "boolean" ? src.redBlueAutoConverge : defaults.redBlueAutoConverge,
+		redBlueFocusAreas: redBlueFocusAreas.length > 0 ? redBlueFocusAreas : [...defaults.redBlueFocusAreas],
 		maxConcurrentSubagents,
 		interactionStyle:
 			src.interactionStyle === "concise" || src.interactionStyle === "warm" || src.interactionStyle === "claude"
@@ -382,7 +407,7 @@ function readPreferences(prefsFile) {
 			}
 		}
 		const sanitized = sanitizePreferences(merged);
-		if (!raw.prefsVersion || Number(raw.prefsVersion) < 4) {
+		if (!raw.prefsVersion || Number(raw.prefsVersion) < 5) {
 			writeJsonAtomic(prefsFile, sanitized);
 		}
 		return sanitized;

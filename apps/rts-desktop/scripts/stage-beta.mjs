@@ -27,8 +27,8 @@ const desktopNodeModules = resolve(appRoot, "node_modules");
 
 const desktopPkg = JSON.parse(readFileSync(join(appRoot, "package.json"), "utf8"));
 const version = typeof desktopPkg.version === "string" ? desktopPkg.version.trim() : "";
-if (!version || version !== "0.1.0-beta.1") {
-	throw new Error(`Expected @rts/desktop version "0.1.0-beta.1", found "${version}"`);
+if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+	throw new Error(`Expected valid semver version in @rts/desktop package.json, found "${version}"`);
 }
 
 if (!existsSync(join(kernelRoot, "dist", "index.js"))) {

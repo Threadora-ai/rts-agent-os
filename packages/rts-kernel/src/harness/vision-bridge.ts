@@ -9,7 +9,7 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
-import type { RuntimeModelSettings } from "../contracts/types.ts";
+import type { RuntimeModelSettings, UsageBucket } from "../contracts/types.ts";
 import {
 	BUILTIN_PROVIDER_PRESETS,
 	createIsolatedModelRuntime,
@@ -19,6 +19,7 @@ import {
 import { inspectAndValidateImageBuffer, MAX_IMAGE_BYTES } from "../threads/thread-attachments.ts";
 import { assertNoSymlinkEscape } from "../workspace/path-guard.ts";
 
+import { extractAssistantCacheStats } from "./cache-prompt-builder.ts";
 import { createHarnessExtensionFactory } from "./permission-policy.ts";
 
 interface ModelTarget {
@@ -70,6 +71,7 @@ export async function analyzeImagesWithVisionBridge(
 	question: string,
 	agentDir: string,
 	signal?: AbortSignal,
+	onUsage?: (usage: UsageBucket) => void,
 ): Promise<string> {
 	signal?.throwIfAborted();
 	const { modelRuntime, model } = await createIsolatedModelRuntime({ keyStore: keys, ...target });
@@ -104,6 +106,11 @@ export async function analyzeImagesWithVisionBridge(
 		noTools: "all",
 		thinkingLevel: "off",
 	});
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			onUsage?.(extractAssistantCacheStats(event.message, undefined));
+		}
+	});
 	const abort = () => {
 		void session.abort().catch(() => {});
 	};
@@ -128,6 +135,7 @@ export async function analyzeImagesWithVisionBridge(
 		return text;
 	} finally {
 		signal?.removeEventListener("abort", abort);
+		unsubscribe();
 		session.dispose();
 	}
 }
@@ -137,6 +145,7 @@ export function createAnalyzeImageTool(
 	agentDir: string,
 	keys: RuntimeKeyStore,
 	target: () => ModelTarget | undefined,
+	onUsage?: (usage: UsageBucket) => void,
 ): ToolDefinition {
 	const parameters = Type.Object({ path: Type.String(), question: Type.Optional(Type.String()) });
 	return {
@@ -188,6 +197,7 @@ export function createAnalyzeImageTool(
 				args.question ?? "",
 				agentDir,
 				signal,
+				onUsage,
 			);
 			return { content: [{ type: "text", text }], details: undefined };
 		},

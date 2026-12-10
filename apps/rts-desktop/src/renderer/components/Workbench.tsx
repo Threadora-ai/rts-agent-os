@@ -198,6 +198,8 @@ export function Workbench({
 		[diff],
 	);
 	const [previewEntry, setPreviewEntry] = useState<string>("");
+	const [previewViewport, setPreviewViewport] = useState<"fluid" | "desktop" | "mobile">("fluid");
+	const [previewReloadNonce, setPreviewReloadNonce] = useState(0);
 
 	useEffect(() => {
 		setSelectedFilePath(null);
@@ -205,6 +207,12 @@ export function Workbench({
 		setFileContent("");
 		setPreviewEntry("");
 	}, [thread?.threadId]);
+
+	useEffect(() => {
+		if (!preview?.running) return;
+		if (thread?.status === "running" || thread?.status === "waiting_approval") return;
+		setPreviewReloadNonce((n) => n + 1);
+	}, [preview?.running, preview?.url, thread?.revision, thread?.status, diff.length, focusArtifact?.nonce]);
 
 	useEffect(() => {
 		if (previewEntry && !htmlPreviewCandidates.includes(previewEntry)) {
@@ -603,9 +611,37 @@ export function Workbench({
 								</>
 							)}
 							{preview?.running ? (
-								<button type="button" className="btn-danger-ghost btn-sm" onClick={() => void onStopPreview()}>
-									停止预览
-								</button>
+								<>
+									<div className="wb-preview-viewport-group" role="group" aria-label="预览视口宽度">
+										{(
+											[
+												{ id: "fluid", label: "自适应" },
+												{ id: "desktop", label: "桌面 1280" },
+												{ id: "mobile", label: "窄屏 390" },
+											] as const
+										).map((vp) => (
+											<button
+												key={vp.id}
+												type="button"
+												className={`wb-vp-btn ${previewViewport === vp.id ? "is-active" : ""}`}
+												onClick={() => setPreviewViewport(vp.id)}
+											>
+												{vp.label}
+											</button>
+										))}
+									</div>
+									<button
+										type="button"
+										className="btn-chip-action"
+										onClick={() => setPreviewReloadNonce((n) => n + 1)}
+										title="重新加载预览画面"
+									>
+										刷新
+									</button>
+									<button type="button" className="btn-danger-ghost btn-sm" onClick={() => void onStopPreview()}>
+										停止预览
+									</button>
+								</>
 							) : (
 								<button
 									type="button"
@@ -619,12 +655,15 @@ export function Workbench({
 						</div>
 					</div>
 					{preview?.running && preview.url ? (
-						<iframe
-							className="wb-preview-frame"
-							src={preview.url}
-							title="隔离本地预览"
-							sandbox="allow-scripts"
-						/>
+						<div className={`wb-preview-stage vp-${previewViewport}`} data-testid="wb-preview-stage">
+							<iframe
+								key={`${preview.url}::${previewReloadNonce}`}
+								className="wb-preview-frame"
+								src={`${preview.url}${preview.url.includes("?") ? "&" : "?"}_r=${previewReloadNonce}`}
+								title="隔离本地预览"
+								sandbox="allow-scripts"
+							/>
+						</div>
 					) : (
 						<div className="wb-empty-state">
 							在顶部下拉选一个 HTML/SVG 文件并点「启动本地预览」，即可在沙箱环回端口中查看渲染效果。

@@ -1,6 +1,6 @@
 {
 	"name": "@rts/desktop",
-	"version": "0.1.0-beta.1",
+	"version": "0.2.0",
 	"private": true,
 	"type": "module",
 	"main": "electron/main.cjs",
@@ -10,6 +10,7 @@
 		"verify:phase1": "node scripts/verify-phase1.mjs",
 		"verify:campaign-ui": "node scripts/campaign-workbench-smoke.mjs",
 		"stage:beta": "node scripts/stage-beta.mjs",
+		"package:portable": "node scripts/package-portable.mjs",
 		"verify:beta-launch": "node scripts/verify-beta-launch.mjs",
 		"start": "electron ."
 	},

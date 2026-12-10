@@ -576,7 +576,32 @@ export interface DiffEvidenceRef {
 
 export type RedBlueEvidenceRef = CommandEvidenceRef | CodeEvidenceRef | RuleEvidenceRef | DiffEvidenceRef;
 
+export const RED_AUDIT_CATEGORIES = [
+	"bug",
+	"motion_physics",
+	"visual_craft",
+	"interaction_ux",
+	"architecture_perf",
+] as const;
+export type RedAuditCategory = (typeof RED_AUDIT_CATEGORIES)[number];
+
+export function isRedAuditCategory(value: unknown): value is RedAuditCategory {
+	return RED_AUDIT_CATEGORIES.some((category) => category === value);
+}
+
+export const DEFAULT_RED_FOCUS_AREAS: readonly RedAuditCategory[] = [
+	"bug",
+	"motion_physics",
+	"visual_craft",
+	"interaction_ux",
+];
+
+export function parseRedFocusAreas(value: unknown): RedAuditCategory[] | undefined {
+	return Array.isArray(value) ? [...new Set(value.filter(isRedAuditCategory))] : undefined;
+}
+
 export interface VerificationFinding {
+	category?: RedAuditCategory;
 	findingId: string;
 	campaignId: string;
 	wave: 1 | 2 | 3;
@@ -665,6 +690,7 @@ export interface WorkerAssignment {
 	thinkingLevel?: ThinkingLevel;
 	reconPreviousError?: string;
 	overridePrompt?: string;
+	onUsage?: (usage: UsageBucket) => void;
 	onStreamDelta?: (event: Pick<RedBlueStreamDeltaPayload, "kind" | "delta" | "toolName" | "toolSummary">) => void;
 }
 
@@ -713,6 +739,8 @@ export type ThreadRedBlueStatus =
 	| "error";
 
 export interface ThreadRedBlueState {
+	autoConvergeRound?: number;
+	autoConvergeMaxRounds?: number;
 	criticProviderId?: string;
 	criticModelId?: string;
 	conversationId: string;
@@ -872,7 +900,17 @@ export interface WorkspaceMountRecord {
 	updatedAt: string;
 }
 
+export interface UsageBucket {
+	inputTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	outputTokens: number;
+	totalTokens: number;
+	costUsd: number;
+}
+
 export interface ThreadUsageSummary {
+	usageBreakdown?: Record<"main" | "subagents" | "redCritic" | "visionBridge", UsageBucket>;
 	turns: number;
 	userTurns?: number;
 	assistantSteps?: number;
@@ -1042,7 +1080,20 @@ export interface RedCriticOverrides {
 	redThinkingLevel?: ThinkingLevel | null;
 }
 
+export interface ThreadRedBlueStartInput extends RedCriticOverrides {
+	trigger?: "auto" | "manual" | "recheck";
+	turnId?: string;
+	changedPaths?: readonly string[];
+	goal?: string;
+	customAuditPrompt?: string;
+	enableLlmRedCritic?: boolean;
+	auditFocusAreas?: RedAuditCategory[];
+	includeOptimizations?: boolean;
+}
+
 export interface RuntimeModelSettings {
+	redBlueAutoConverge?: boolean;
+	redBlueFocusAreas?: RedAuditCategory[];
 	defaultRedProviderId: string | null;
 	defaultRedModelId: string | null;
 	defaultRedThinkingLevel: ThinkingLevel | null;
@@ -1117,6 +1168,7 @@ export interface ThreadToolDeltaPayload {
 }
 
 export type ThreadEventKind =
+	| "thread.turn.narration"
 	| "thread.state"
 	| "thread.message.delta"
 	| "thread.message.end"

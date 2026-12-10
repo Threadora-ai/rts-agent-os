@@ -1,5 +1,5 @@
 import type { ToastItem } from "../types.ts";
-import { XIcon } from "./Icons.tsx";
+import { CheckIcon, InfoIcon, XIcon } from "./Icons.tsx";
 
 interface ToastStackProps {
 	toasts: ToastItem[];
@@ -13,7 +13,9 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
 		<div className="toast-stack" data-testid="toast-stack" role="status" aria-live="polite">
 			{toasts.map((toast) => (
 				<div key={toast.id} className={`toast-pill is-${toast.kind}`} data-testid="toast-pill">
-					<span className="toast-dot" aria-hidden="true" />
+					<span className="toast-icon" aria-hidden="true">
+						{toast.kind === "ok" ? <CheckIcon size={11} /> : <InfoIcon size={11} />}
+					</span>
 					<span className="toast-text">{toast.message}</span>
 					<button
 						type="button"

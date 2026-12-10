@@ -39,6 +39,7 @@ import {
 	type ProjectBuildingRecord,
 	type ProviderAuthStatus,
 	type ProviderPreset,
+	type RedAuditCategory,
 	type RedBlueArenaMessage,
 	type RedBlueCheckRun,
 	type RedBlueLiveStreamState,
@@ -152,6 +153,7 @@ function computeDiffOperationId(threadId: string, items: readonly ThreadDiffFile
 
 const DEFAULT_PREFERENCES: DesktopPreferences = {
 	theme: "dark",
+	proseFontPreset: "modern",
 	density: "comfortable",
 	sendKeyMode: "enter",
 	showTurnMetrics: true,
@@ -168,6 +170,8 @@ const DEFAULT_PREFERENCES: DesktopPreferences = {
 	defaultRedProviderId: "",
 	defaultRedModelId: "",
 	defaultRedThinkingLevel: "low",
+	redBlueAutoConverge: false,
+	redBlueFocusAreas: ["bug", "motion_physics", "visual_craft", "interaction_ux"],
 	visionBridgeEnabled: true,
 	visionProviderId: "",
 	visionModelId: "",
@@ -277,6 +281,10 @@ export function App() {
 	const [splitRatio, setSplitRatio] = useState<number | null>(null);
 	const splitStageRef = useRef<HTMLDivElement | null>(null);
 	const redBlueStatusByThreadRef = useRef<Map<string, ThreadRedBlueState["status"]>>(new Map());
+	const autoConvergeRef = useRef<{ threadId: string; rounds: number; lastReviewRunId?: string }>({
+		threadId: "",
+		rounds: 0,
+	});
 	const [replyToFinding, setReplyToFinding] = useState<VerificationFinding | null>(null);
 	const [focusComposerNonce, setFocusComposerNonce] = useState(0);
 	const [sidebarCollapsedOverride, setSidebarCollapsedOverride] = useState<boolean | null>(null);
@@ -1163,6 +1171,18 @@ export function App() {
 								prev && prev.threadId === evt.threadId ? { ...prev, latestNarration: narration } : prev,
 							);
 						}
+					}
+					break;
+				}
+				case "thread.turn.narration": {
+					const narrationText =
+						typeof (evt.data as { text?: unknown })?.text === "string"
+							? String((evt.data as { text?: string }).text).trim()
+							: "";
+					if (narrationText) {
+						setLiveMetrics((prev) =>
+							prev && prev.threadId === evt.threadId ? { ...prev, latestNarration: narrationText } : prev,
+						);
 					}
 					break;
 				}
@@ -2113,9 +2133,13 @@ export function App() {
 		mode: "send" | "queue" | "steer",
 		attachmentIds?: string[],
 		explicitReplyFindingId?: string,
+		isAutoConverge = false,
 	) => {
 		const targetThreadId = activeThreadId;
 		if (!targetThreadId) return;
+		if (!isAutoConverge) {
+			autoConvergeRef.current = { threadId: targetThreadId, rounds: 0, lastReviewRunId: undefined };
+		}
 		const compactMatch = text.trim().match(/^\/compact(?:\s+([\s\S]+))?$/);
 		if (compactMatch && (!attachmentIds || attachmentIds.length === 0)) {
 			await handleCompactThread(compactMatch[1]?.trim() || undefined);
@@ -2315,6 +2339,10 @@ export function App() {
 			const targetThreadId = activeThreadIdRef.current;
 			if (!targetThreadId) return;
 			const trimmedCustom = customAuditPrompt?.trim() || "";
+			const activeAreas: RedAuditCategory[] =
+				preferences.redBlueFocusAreas && preferences.redBlueFocusAreas.length > 0
+					? preferences.redBlueFocusAreas
+					: ["bug", "motion_physics", "visual_craft", "interaction_ux"];
 			setBannerError(null);
 			setRedBlueBusy(true);
 			if (trimmedCustom) {
@@ -2322,12 +2350,26 @@ export function App() {
 				pushToast(`已将纠察问题交给红方定向复核`, "info");
 			}
 			try {
-				const opts = trimmedCustom
-					? {
-							customAuditPrompt: trimmedCustom,
-							goal: `${activeThread?.title || "当前任务"}\n[用户追加红方纠察问题]: ${trimmedCustom}`,
-						}
-					: undefined;
+				const areaLabelMap: Record<RedAuditCategory, string> = {
+					bug: "漏洞与逻辑边缘",
+					motion_physics: "动效与物理连贯性",
+					visual_craft: "视觉排版与对比度",
+					interaction_ux: "交互触达与反馈",
+					architecture_perf: "结构解耦与性能",
+				};
+				const focusSummary = activeAreas.map((a) => areaLabelMap[a] ?? a).join("、");
+				const opts = {
+					auditFocusAreas: activeAreas,
+					includeOptimizations: true,
+					...(trimmedCustom
+						? {
+								customAuditPrompt: trimmedCustom,
+								goal: `${activeThread?.title || "当前任务"}\n[用户追加红方纠察问题]: ${trimmedCustom}`,
+							}
+						: {
+								customAuditPrompt: `请按侦探审校模式复核改动是否彻底生效、有无回退漏洞，并额外检查以下优化方向是否还有可打磨之处（${focusSummary}）。`,
+							}),
+				};
 				const res = await desktopApi.recheckConversationRedBlue(targetThreadId, opts);
 				if (activeThreadIdRef.current === targetThreadId) {
 					setRedBlueState(res.redBlue);
@@ -2341,7 +2383,7 @@ export function App() {
 				setRedBlueBusy(false);
 			}
 		},
-		[activeThread?.title, pushToast],
+		[activeThread?.title, preferences.redBlueFocusAreas, pushToast],
 	);
 
 	const handleStartSplitDrag = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
@@ -2370,6 +2412,7 @@ export function App() {
 	const handleCancelRedBlue = useCallback(async () => {
 		const targetThreadId = activeThreadIdRef.current;
 		if (!targetThreadId) return;
+		autoConvergeRef.current = { threadId: targetThreadId, rounds: 99, lastReviewRunId: undefined };
 		setBannerError(null);
 		setRedBlueBusy(true);
 		try {
@@ -2419,29 +2462,40 @@ export function App() {
 		setFocusComposerNonce((n) => n + 1);
 	}, []);
 
-	const handleFixAllRedBlueFindings = async (findings: VerificationFinding[]) => {
+	const handleFixAllRedBlueFindings = async (
+		findings: VerificationFinding[],
+		isAutoConverge = false,
+	) => {
 		const target = findings.filter((f) => f.status === "open");
 		if (target.length === 0 || !activeThreadId) return;
 		const lines = target.map((f, idx) => {
 			const loc = f.lineStart !== undefined ? `${f.filePath}:${f.lineStart}` : f.filePath;
 			return `${idx + 1}. [${f.severity}] (${f.findingId}) ${loc} — ${f.summary}`;
 		});
-		const intro =
-			target.length === 1
+		const hasOnlyAdvisories = target.every((f) => f.severity === "P2");
+		const intro = hasOnlyAdvisories
+			? target.length === 1
+				? "请参考右侧红方的这条优化建议进一步打磨作品（改完后红方会自动复核）："
+				: `请按以下勾选的 ${target.length} 条红方优化建议提升当前作品质感：`
+			: target.length === 1
 				? "请先修复右侧红方指出的这条问题（改完后红方会自动复检）："
-				: `请逐项修复以下 ${target.length} 条红方核实的问题（改完我会关注红方自动复检结果）：`;
+				: `请逐项修复/优化以下 ${target.length} 条红方反馈（改完我会关注红方自动复检结果）：`;
 		const prompt = [
 			intro,
 			...lines,
-			"改好后用大白话告诉我改了哪儿、为什么这样改，以及还有没有遗留隐患。",
+			"改好后用大白话告诉我改了哪儿、效果有哪些真实提升，以及还有没有遗留隐患。",
 		].join("\n");
-		pushToast(
-			target.length === 1
-				? "已把这条红方问题交给蓝方修复，改完将自动复检"
-				: `已把 ${target.length} 项红方问题交给蓝方修复，修完将自动复检`,
-			"info",
-		);
-		await handleSendTurn(prompt, "send", undefined, target[0]?.findingId);
+		if (!isAutoConverge) {
+			pushToast(
+				hasOnlyAdvisories
+					? `已把 ${target.length} 项优化建议交给蓝方打磨`
+					: target.length === 1
+						? "已把这条红方问题交给蓝方修复，改完将自动复检"
+						: `已把 ${target.length} 项红方反馈交给蓝方处理，改完将自动复检`,
+				"info",
+			);
+		}
+		await handleSendTurn(prompt, "send", undefined, target[0]?.findingId, isAutoConverge);
 	};
 
 	const handleInspectArtifact = useCallback(
@@ -2585,8 +2639,46 @@ export function App() {
 		};
 	}, [activeThread, redBlueState, diff.length]);
 
+	useEffect(() => {
+		if (!preferences.redBlueAutoConverge) return;
+		if (!activeThread || !effectiveRedBlueState || !effectiveRedBlueState.enabled) return;
+		if (effectiveRedBlueState.conversationId !== activeThread.threadId) return;
+		if (activeThread.status !== "idle" || redBlueBusy) return;
+		if (effectiveRedBlueState.status !== "issues_found") return;
+		const openBlocking = effectiveRedBlueState.findings.filter(
+			(f) => (f.severity === "P0" || f.severity === "P1") && f.status === "open",
+		);
+		if (openBlocking.length === 0) return;
+		if (autoConvergeRef.current.threadId !== activeThread.threadId) {
+			autoConvergeRef.current = { threadId: activeThread.threadId, rounds: 0 };
+		}
+		const reviewId =
+			effectiveRedBlueState.activeReviewRunId ||
+			`rev-${effectiveRedBlueState.currentRevision}-rnd-${effectiveRedBlueState.round}`;
+		if (autoConvergeRef.current.lastReviewRunId === reviewId) return;
+		if (autoConvergeRef.current.rounds >= 2) return;
+		autoConvergeRef.current.lastReviewRunId = reviewId;
+		autoConvergeRef.current.rounds += 1;
+		pushToast(
+			`红蓝自动收敛第 ${autoConvergeRef.current.rounds}/2 轮：发现 ${openBlocking.length} 项阻塞缺陷，正交给蓝方修复`,
+			"info",
+		);
+		void handleFixAllRedBlueFindings(openBlocking, true);
+	}, [
+		preferences.redBlueAutoConverge,
+		activeThread?.threadId,
+		activeThread?.status,
+		effectiveRedBlueState,
+		redBlueBusy,
+		pushToast,
+	]);
+
 	return (
-		<div className="app-shell" data-density={preferences.density}>
+		<div
+			className="app-shell"
+			data-density={preferences.density}
+			data-prose-font={preferences.proseFontPreset ?? "modern"}
+		>
 			<TitleBar
 				appMode={appMode}
 				appVersion={appVersion}
@@ -3149,6 +3241,24 @@ export function App() {
 													redModelId={activeThread?.redModelId ?? preferences.defaultRedModelId ?? ""}
 													mainProviderId={activeThread?.mainProviderId}
 													mainModelId={activeThread?.mainModelId}
+													focusAreas={preferences.redBlueFocusAreas}
+													onChangeFocusAreas={(nextAreas) =>
+														void handleSavePreferences({ redBlueFocusAreas: nextAreas })
+													}
+													autoConverge={Boolean(preferences.redBlueAutoConverge)}
+													onToggleAutoConverge={(enabled) => {
+														if (!enabled && activeThread) {
+															autoConvergeRef.current = { threadId: activeThread.threadId, rounds: 99 };
+														}
+														void handleSavePreferences({ redBlueAutoConverge: enabled }).then(() =>
+															pushToast(
+																enabled
+																	? "已开启自动攻防收敛（最多自动返修 2 轮）"
+																	: "已关闭自动攻防收敛",
+																"info",
+															),
+														);
+													}}
 													onChangeRedModel={
 														activeThread
 															? (providerId, modelId) =>

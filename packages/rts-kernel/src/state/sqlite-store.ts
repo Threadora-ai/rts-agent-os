@@ -32,6 +32,7 @@ import {
 	type EcosystemTrustGrantRecord,
 	type FogMeasurement,
 	type FogTotals,
+	isRedAuditCategory,
 	type MineLease,
 	type ModuleTelemetry,
 	type PendingCampaignMountConflictRecord,
@@ -1036,7 +1037,9 @@ export class SqliteStore {
 			["red_blue_status", "TEXT NOT NULL DEFAULT 'idle'"],
 			["active_plan_json", "TEXT"],
 		]);
+		ensureColumns("thread_findings", [["category", "TEXT"]]);
 		ensureColumns("findings", [
+			["category", "TEXT"],
 			["issue_key", "TEXT"],
 			["rule_id", "TEXT"],
 			["source", "TEXT"],
@@ -2755,6 +2758,7 @@ export class SqliteStore {
 			campaignId: String(row.campaign_id ?? row.thread_id ?? ""),
 			wave: Number(row.wave) as 1 | 2 | 3,
 			severity: row.severity as VerificationFinding["severity"],
+			...(isRedAuditCategory(row.category) ? { category: row.category } : {}),
 			fingerprint: String(row.fingerprint),
 			revision: Number(row.revision),
 			sectorId: String(row.sector_id),
@@ -2805,7 +2809,7 @@ export class SqliteStore {
 					this.db
 						.prepare(
 							`UPDATE findings
-							SET wave = ?, severity = ?, fingerprint = ?, revision = ?, sector_id = ?, file_path = ?, line_start = ?, line_end = ?,
+							SET wave = ?, severity = ?, category = COALESCE(?, category), fingerprint = ?, revision = ?, sector_id = ?, file_path = ?, line_start = ?, line_end = ?,
 								summary = ?, evidence = ?, verifier_cmd = ?, issue_key = ?, rule_id = ?, source = ?, round = ?,
 								check_run_id = ?, evidence_refs_json = ?, verdict = ?, suggested_verifier_cmd = ?,
 								clearance_status = ?, clearance_note = ?
@@ -2814,6 +2818,7 @@ export class SqliteStore {
 						.run(
 							finding.wave,
 							finding.severity,
+							finding.category ?? null,
 							finding.fingerprint,
 							finding.revision,
 							finding.sectorId,
@@ -2841,18 +2846,19 @@ export class SqliteStore {
 			this.db
 				.prepare(
 					`INSERT OR REPLACE INTO findings (
-						finding_id, campaign_id, wave, severity, fingerprint, revision,
+						finding_id, campaign_id, wave, severity, category, fingerprint, revision,
 						sector_id, file_path, line_start, line_end, summary, evidence, verifier_cmd, status,
 						issue_key, rule_id, source, round, check_run_id, evidence_refs_json, verdict,
 						suggested_verifier_cmd, clearance_status, clearance_note, cleared_at_revision,
 						cleared_by_check_run_id, accepted_at, accepted_reason
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				)
 				.run(
 					finding.findingId,
 					finding.campaignId,
 					finding.wave,
 					finding.severity,
+					finding.category ?? null,
 					finding.fingerprint,
 					finding.revision,
 					finding.sectorId,
@@ -2994,7 +3000,7 @@ export class SqliteStore {
 					this.db
 						.prepare(
 							`UPDATE thread_findings
-							SET wave = ?, severity = ?, fingerprint = ?, revision = ?, sector_id = ?, file_path = ?, line_start = ?, line_end = ?,
+							SET wave = ?, severity = ?, category = COALESCE(?, category), fingerprint = ?, revision = ?, sector_id = ?, file_path = ?, line_start = ?, line_end = ?,
 								summary = ?, evidence = ?, verifier_cmd = ?, issue_key = ?, rule_id = ?, source = ?, round = ?,
 								check_run_id = ?, evidence_refs_json = ?, verdict = ?, suggested_verifier_cmd = ?,
 								clearance_status = ?, clearance_note = ?, updated_at = ?
@@ -3003,6 +3009,7 @@ export class SqliteStore {
 						.run(
 							finding.wave,
 							finding.severity,
+							finding.category ?? null,
 							finding.fingerprint,
 							finding.revision,
 							finding.sectorId,
@@ -3033,17 +3040,18 @@ export class SqliteStore {
 			this.db
 				.prepare(
 					`INSERT OR REPLACE INTO thread_findings (
-						finding_id, thread_id, wave, severity, fingerprint, revision, sector_id, file_path, line_start, line_end,
+						finding_id, thread_id, wave, severity, category, fingerprint, revision, sector_id, file_path, line_start, line_end,
 						summary, evidence, verifier_cmd, status, issue_key, rule_id, source, round, check_run_id, evidence_refs_json,
 						verdict, suggested_verifier_cmd, clearance_status, clearance_note, cleared_at_revision, cleared_by_check_run_id,
 						accepted_at, accepted_reason, created_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				)
 				.run(
 					finding.findingId,
 					threadId,
 					finding.wave,
 					finding.severity,
+					finding.category ?? null,
 					finding.fingerprint,
 					finding.revision,
 					finding.sectorId,
@@ -4868,6 +4876,10 @@ export class SqliteStore {
 			}
 			return this.getThread(threadId);
 		});
+	}
+
+	saveThreadUsage(threadId: string, usage: ThreadUsageSummary): void {
+		this.db.prepare("UPDATE threads SET usage_json = ? WHERE thread_id = ?").run(JSON.stringify(usage), threadId);
 	}
 
 	saveThread(thread: ThreadRecord): ThreadRecord {

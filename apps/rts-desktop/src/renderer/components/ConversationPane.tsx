@@ -42,6 +42,7 @@ import {
 	computeCacheHitPct,
 	computeTokensPerSec,
 	formatDurationMs,
+	formatCostWithCny,
 	formatTokPerSec,
 	isDirectOpenAllowed,
 } from "../utils/format.ts";
@@ -274,6 +275,7 @@ function describeLiveActivity(
 	isWaitingApproval: boolean,
 	hasFirstToken: boolean,
 	waitingUserQuestion = false,
+	elapsedMs = 0,
 ): string {
 	if (waitingUserQuestion) return "先跟你对齐一下，选好方向我就接着推进…";
 	if (isWaitingApproval) return "正在等你确认这条终端命令…";
@@ -309,7 +311,9 @@ function describeLiveActivity(
 		}
 	}
 	if (hasFirstToken) return "正在组织语言与回复…";
-	return "正在理清思路…";
+	if (elapsedMs < 2000) return "正在读懂你的要求…";
+	if (elapsedMs < 6000) return "正在拆解结构与上下文…";
+	return "深度推演中，即将落笔…";
 }
 
 function getGentleGreeting(): string {
@@ -850,6 +854,7 @@ function LiveRunStrip({
 		thread.status === "waiting_approval",
 		Boolean(liveMetrics?.firstTokenAtMs),
 		waitingUserQuestion,
+		elapsedMs,
 	);
 
 	return (
@@ -1297,7 +1302,7 @@ function AssistantTurnBlock({
 					<span>· 读缓存 {sumCacheRead.toLocaleString()}</span>
 					<span>· 新输入 {sumInput.toLocaleString()}</span>
 					<span>· 输出 {sumOutput.toLocaleString()}</span>
-					<span>· ${sumCost.toFixed(4)}</span>
+					<span>· {formatCostWithCny(sumCost) || `$${sumCost.toFixed(4)}`}</span>
 					<span className="usage-model">{modelLabel}</span>
 				</div>
 			)}

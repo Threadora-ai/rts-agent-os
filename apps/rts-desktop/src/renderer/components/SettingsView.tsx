@@ -8,6 +8,7 @@ import type {
 	FetchProviderModelsResponse,
 	PermissionLevel,
 	PreferenceMutationOp,
+	ProseFontPreset,
 	ProviderAuthStatus,
 	ProviderPreset,
 	RuntimeSettingsSnapshot,
@@ -17,7 +18,13 @@ import type {
 	VaultProviderSummary,
 	WorkspaceMountRecord,
 } from "../types.ts";
-import { computeCacheHitPct, computeTokensPerSec, formatDurationMs, formatTokPerSec } from "../utils/format.ts";
+import {
+	computeCacheHitPct,
+	computeTokensPerSec,
+	formatCostWithCny,
+	formatDurationMs,
+	formatTokPerSec,
+} from "../utils/format.ts";
 import {
 	ALL_THINKING_LEVELS,
 	buildAvailableModelCatalog,
@@ -641,6 +648,59 @@ export function SettingsView({
 											<span>柔和纸感日间阅读工作台</span>
 										</div>
 									</button>
+								</div>
+							</div>
+
+							<div className="setting-group">
+								<div className="setting-group-title">对话正文排版字体</div>
+								<div className="setting-group-note">
+									兼顾中文长段阅读与中英混排舒适度，实时切换主对话区的排印气质。
+								</div>
+								<div className="choice-card-grid is-three-col">
+									{(
+										[
+											{
+												id: "modern",
+												title: "现代清晰（推荐）",
+												desc: "无衬线阅读流 + 优化行距与字重对比，适合高频技术讨论与图文混排。",
+											},
+											{
+												id: "editorial",
+												title: "温润书卷衬线",
+												desc: "搭配中文宋体/思源衬线，接近精品长文与杂志专栏的安静阅读感。",
+											},
+											{
+												id: "compact",
+												title: "紧凑工程体",
+												desc: "略紧凑的字号与行高，让窄屏与双栏模式下同屏容纳更多代码与推演。",
+											},
+										] as Array<{ id: ProseFontPreset; title: string; desc: string }>
+									).map((fontOpt) => {
+										const currentPreset = preferences.proseFontPreset ?? "modern";
+										const selected = currentPreset === fontOpt.id;
+										return (
+											<button
+												key={fontOpt.id}
+												type="button"
+												className={`choice-card ${selected ? "is-selected" : ""}`}
+												data-testid={`prose-font-${fontOpt.id}`}
+												onClick={() =>
+													void savePref(
+														{ proseFontPreset: fontOpt.id },
+														`已切换正文排印为「${fontOpt.title.replace("（推荐）", "")}」`,
+													)
+												}
+											>
+												<div className="choice-card-top">
+													<span className="choice-radio">
+														{selected && <span className="choice-radio-dot" />}
+													</span>
+													<strong>{fontOpt.title}</strong>
+												</div>
+												<div className="choice-card-desc">{fontOpt.desc}</div>
+											</button>
+										);
+									})}
 								</div>
 							</div>
 
@@ -1743,8 +1803,10 @@ export function SettingsView({
 
 								<div className="stat-card">
 									<div className="stat-label">累计模型花费</div>
-									<div className="stat-value">${aggregateStats.totalCostUsd.toFixed(4)}</div>
-									<div className="stat-sub">按当前会话累计账单汇总</div>
+									<div className="stat-value">
+										{formatCostWithCny(aggregateStats.totalCostUsd) || `$${aggregateStats.totalCostUsd.toFixed(4)}`}
+									</div>
+									<div className="stat-sub">已按人民币参考汇率折算 · 含跨会话累计账单</div>
 								</div>
 							</div>
 
@@ -1766,6 +1828,29 @@ export function SettingsView({
 												: "待统计"}
 										</span>
 									</div>
+									{activeThread.usage.usageBreakdown && (
+										<div className="settings-live-grid" data-testid="cache-usage-breakdown-grid">
+											{(
+												[
+													{ key: "main", label: "主对话" },
+													{ key: "subagents", label: "子代理侦察" },
+													{ key: "redCritic", label: "红方审阅" },
+													{ key: "visionBridge", label: "视觉桥接" },
+												] as const
+											).map(({ key, label }) => {
+												const bucket = activeThread.usage.usageBreakdown![key];
+												return (
+													<div key={key} className="settings-live-metric">
+														<span>{label}</span>
+														<strong>{bucket.totalTokens.toLocaleString()} tokens</strong>
+														<span className="muted-sm">
+															{formatCostWithCny(bucket.costUsd) || `$${bucket.costUsd.toFixed(4)}`}
+														</span>
+													</div>
+												);
+											})}
+										</div>
+									)}
 								</div>
 							)}
 

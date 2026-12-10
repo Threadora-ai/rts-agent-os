@@ -33,9 +33,11 @@ import type {
 	SectorBlueprint,
 	SectorBlueprintInput,
 	SquadMemberProfile,
+	UsageBucket,
 	VerificationFinding,
 	WorkerAssignment,
 } from "../contracts/types.ts";
+import { DEFAULT_RED_FOCUS_AREAS, isRedAuditCategory, type RedAuditCategory } from "../contracts/types.ts";
 import type { EconomyPowerGovernor } from "../governor/economy-power.ts";
 import type { RuntimeKeyStore } from "../providers/presets.ts";
 import {
@@ -64,6 +66,7 @@ export interface RedBlueVerificationResult {
 }
 
 export interface RedBlueVerifyCallbacks {
+	onCriticUsage?: (usage: UsageBucket) => void;
 	onStreamDelta?: (delta: RedBlueStreamDeltaPayload) => void;
 	onCheckRun?: (run: RedBlueCheckRun) => void;
 	onFinding?: (finding: VerificationFinding) => void;
@@ -156,6 +159,7 @@ export interface HtmlSvgCheckIssue {
 }
 
 interface CandidateFinding {
+	category?: RedAuditCategory;
 	wave: 1 | 2 | 3;
 	source: RedBlueWaveSource;
 	severity: VerificationFinding["severity"];
@@ -171,6 +175,15 @@ interface CandidateFinding {
 	evidenceRefs?: RedBlueEvidenceRef[];
 	verdict?: "confirmed" | "advisory" | "unverified";
 }
+
+const AUDIT_LENSES: Record<RedAuditCategory, string> = {
+	bug: "Logic boundaries, races, empty and error states, broken imports or selectors.",
+	motion_physics:
+		"Check stationary motion (原地骑车 / 原地踏步), joint contact, keyframes and animation-induced reflow.",
+	visual_craft: "Inspect type hierarchy, contrast, CJK clipping at narrow widths, spacing and alignment.",
+	interaction_ux: "Trace controls and feedback through hover, focus, loading, disabled and error states.",
+	architecture_perf: "Look for duplicated logic, avoidable renders or loops, coupling and monolithic blocks.",
+};
 
 export const HP_DAMAGE_BY_SEVERITY: Readonly<Record<VerificationFinding["severity"], number>> = {
 	P0: 35,
@@ -572,6 +585,7 @@ function scanStaticRules(
 }
 
 export interface ParsedCriticFinding {
+	category?: RedAuditCategory;
 	severity: VerificationFinding["severity"];
 	filePath: string;
 	lineStart?: number;
@@ -667,6 +681,7 @@ export function parseRedCriticResponse(assistantText: string): ParsedRedCriticRe
 				: undefined;
 		valid.push({
 			severity: sev,
+			...(isRedAuditCategory(rec.category) ? { category: rec.category } : {}),
 			filePath: rec.filePath.trim(),
 			...(lineStart !== undefined ? { lineStart } : {}),
 			...(lineEnd !== undefined ? { lineEnd } : {}),
@@ -1124,6 +1139,8 @@ export class RedBlueArena {
 		defaultProviderId: string;
 		defaultModelId: string;
 		criticThinkingLevel?: WorkerAssignment["thinkingLevel"];
+		auditFocusAreas?: RedAuditCategory[];
+		includeOptimizations?: boolean;
 		changedPaths?: readonly string[];
 		turnId?: string;
 		enableLlmRedCritic?: boolean;
@@ -1173,6 +1190,8 @@ export class RedBlueArena {
 				defaultProviderId: params.defaultProviderId,
 				defaultModelId: params.defaultModelId,
 				criticThinkingLevel: params.criticThinkingLevel,
+				auditFocusAreas: params.auditFocusAreas,
+				includeOptimizations: params.includeOptimizations ?? true,
 				sectors: [syntheticSector],
 				...(params.changedPaths ? { changedPaths: params.changedPaths } : {}),
 				...(params.turnId ? { turnId: params.turnId } : {}),
@@ -1208,6 +1227,8 @@ export class RedBlueArena {
 		defaultProviderId: string;
 		defaultModelId: string;
 		criticThinkingLevel?: WorkerAssignment["thinkingLevel"];
+		auditFocusAreas?: RedAuditCategory[];
+		includeOptimizations?: boolean;
 		sectors: readonly SectorBlueprint[];
 		isMounted?: boolean;
 		mountRootPath?: string;
@@ -1322,6 +1343,7 @@ export class RedBlueArena {
 				campaignId: conversationId,
 				wave: c.wave,
 				severity: c.severity,
+				...(c.category ? { category: c.category } : {}),
 				fingerprint,
 				revision,
 				sectorId,
@@ -2258,10 +2280,36 @@ export class RedBlueArena {
 					round <= 1
 						? "Verification Round 1 (Thorough Upgrade Audit): report concrete functional bugs, security risks, or significant visual/structural craft flaws as P0/P1 so Blue fixes them."
 						: `Verification Round ${round} (Post-Repair Convergence Check): verify previous fixes cleanly. Emit P0 or P1 ONLY for genuinely broken runtime behavior, security holes, syntax/broken scripts, or visibly disconnected/clipped/overlapping geometry. Report minor subjective polish preferences strictly as P2 so verified repairs converge.`;
+				const optimize = params.includeOptimizations === true;
+				const focus = params.auditFocusAreas ?? (optimize ? DEFAULT_RED_FOCUS_AREAS : (["bug"] as const));
+				const detectiveFocusBlock = [
+					"Act as a forensic detective. Trace previous repairs end-to-end: check for superficial stubs, half-fixed state or CSS, and regressions.",
+					...(round > 1 && params.existingOpenFindings?.length
+						? [
+								"Prior findings to recheck against current code:",
+								...params.existingOpenFindings.map((finding) =>
+									JSON.stringify({
+										severity: finding.severity,
+										filePath: finding.filePath,
+										lineStart: finding.lineStart,
+										summary: finding.summary,
+									}),
+								),
+							]
+						: []),
+					...focus.map((area) => `${area}: ${AUDIT_LENSES[area]}`),
+					...(round > 1 && optimize
+						? [
+								"Once blocking P0/P1 defects are fixed, the review passes. Still report up to 3 high-value, actionable P2 optimization suggestions in the selected lenses. Cite the actual file, line, and verbatim evidence and specify a category for each. Never invent a suggestion to fill a quota.",
+							]
+						: []),
+					...(!optimize ? ["Report defects only; omit optional optimization suggestions."] : []),
+				].join("\n");
 				const inspectionQuestion = params.customAuditPrompt?.trim();
 				const criticPrompt = [
 					`Goal: ${goal}`,
 					roundGuidance,
+					detectiveFocusBlock,
 					`Audited files (${deliverableList.length}): ${deliverableList.join(", ") || "(none)"}`,
 					...(deletedFiles.length > 0
 						? [
@@ -2282,12 +2330,13 @@ export class RedBlueArena {
 								].join("\n"),
 							]
 						: []),
-					`Respond ONLY with valid JSON matching: {"findings":[{"severity":"P0"|"P1"|"P2","filePath":"exact/relative/path","lineStart":1,"summary":"concise defect","evidence":"exact verbatim code/markup quote from that line","verifierCmd":"optional suggested command"}]}`,
+					`Respond ONLY with valid JSON matching: {"findings":[{"severity":"P0"|"P1"|"P2","category":"bug"|"motion_physics"|"visual_craft"|"interaction_ux"|"architecture_perf","filePath":"exact/relative/path","lineStart":1,"summary":"concise defect or optimization","evidence":"exact verbatim code/markup quote from that line","verifierCmd":"optional suggested command"}]}`,
 					"每条 summary 用一句简短通俗的中文大白话（最好不超过 45 个汉字）说明哪里坏了或看起来不对，以及用户会受到什么实际影响。避免编译器或规范术语，不要重复 filePath；evidence 仍须逐字引用对应代码或标记。",
-					`If no real defects remain, return {"findings":[]}. Never invent nonexistent file paths or fake quotes.`,
+					`If no evidenced defects or requested actionable improvements remain, return {"findings":[]}. Never invent nonexistent file paths or fake quotes.`,
 				].join("\n\n");
 
 				const criticWorker = this.deps.createWorker(redMember);
+				let reportedUsage = false;
 				const res = await runStreamingCritic(
 					criticWorker,
 					{
@@ -2308,12 +2357,27 @@ export class RedBlueArena {
 						...(params.mountRootPath ? { mountRootPath: params.mountRootPath } : {}),
 						thinkingLevel: params.criticThinkingLevel,
 						overridePrompt: criticPrompt,
+						onUsage: (usage) => {
+							reportedUsage = true;
+							params.callbacks?.onCriticUsage?.(usage);
+						},
 					},
 					params.signal,
 					{ conversationId, reviewRunId, checkRunId: wave2bCheckRunId, round, revision },
 					params.callbacks?.onStreamDelta,
 				);
 
+				if (!reportedUsage && (res.totalTokens || res.totalCostUsd)) {
+					// Custom workers may provide only aggregate receipts.
+					params.callbacks?.onCriticUsage?.({
+						inputTokens: 0,
+						outputTokens: 0,
+						cacheReadTokens: 0,
+						cacheWriteTokens: 0,
+						totalTokens: res.totalTokens,
+						costUsd: res.totalCostUsd,
+					});
+				}
 				if (params.signal.aborted || res.status === "cancelled") {
 					wave2bStatus = "cancelled";
 					wave2bSummary = "红方 LLM 审查已中止";
@@ -2332,8 +2396,10 @@ export class RedBlueArena {
 						wave2bComplete = true;
 						unverifiedDropped = parsed.rejectedCount;
 						let blockingAdded = 0;
+						let advisories = 0;
 
 						for (const item of parsed.findings) {
+							if (round > 1 && optimize && item.severity === "P2" && advisories >= 3) continue;
 							const verified = verifyWave2bCandidate(verifyDir, item, auditFilesByLower, revision);
 							if (!verified) {
 								unverifiedDropped += 1;
@@ -2343,6 +2409,7 @@ export class RedBlueArena {
 								wave: 2,
 								source: "wave2b",
 								severity: item.severity,
+								category: item.category,
 								ruleId: "wave2-llm-critic",
 								filePath: verified.canonicalPath,
 								lineStart: verified.lineStart,
@@ -2359,6 +2426,7 @@ export class RedBlueArena {
 							});
 							if (saved) {
 								wave2bFindingIds.push(saved.findingId);
+								if (saved.severity === "P2") advisories += 1;
 								if (saved.severity === "P0" || saved.severity === "P1") {
 									blockingAdded += 1;
 								}

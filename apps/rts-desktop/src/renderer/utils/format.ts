@@ -38,6 +38,14 @@ export function formatTokPerSec(tps: number): string {
 	return `${tps.toFixed(1)} tok/s`;
 }
 
+export function formatCostWithCny(costUsd: number, cnyRate = 7.2): string {
+	if (!Number.isFinite(costUsd) || costUsd <= 0) return "";
+	const cny = costUsd * cnyRate;
+	const cnyLabel = cny < 0.01 ? `≈¥${cny.toFixed(4)}` : `≈¥${cny.toFixed(2)}`;
+	const usdLabel = costUsd < 0.01 ? `$${costUsd.toFixed(4)}` : `$${costUsd.toFixed(3)}`;
+	return `${cnyLabel} (${usdLabel})`;
+}
+
 export function formatRelativeTime(iso: string): string {
 	const ts = Date.parse(iso);
 	if (!Number.isFinite(ts)) return "";

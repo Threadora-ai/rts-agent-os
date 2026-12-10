@@ -688,7 +688,14 @@ export const desktopApi = {
 	},
 	startConversationRedBlue(
 		conversationId: string,
-		opts?: { changedPaths?: string[]; goal?: string; enableLlmRedCritic?: boolean; wait?: boolean },
+		opts?: {
+			changedPaths?: string[];
+			goal?: string;
+			auditFocusAreas?: string[];
+			includeOptimizations?: boolean;
+			enableLlmRedCritic?: boolean;
+			wait?: boolean;
+		},
 	): Promise<{ started: boolean; redBlue: ThreadRedBlueState }> {
 		return callKernel("POST", `/v1/conversations/${encodeURIComponent(conversationId)}/red-blue/start`, opts ?? {});
 	},
@@ -698,6 +705,8 @@ export const desktopApi = {
 			changedPaths?: string[];
 			goal?: string;
 			customAuditPrompt?: string;
+			auditFocusAreas?: string[];
+			includeOptimizations?: boolean;
 			enableLlmRedCritic?: boolean;
 			wait?: boolean;
 		},
