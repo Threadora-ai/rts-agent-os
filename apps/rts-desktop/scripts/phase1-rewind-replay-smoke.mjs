@@ -390,7 +390,7 @@ try {
 				const dlg = document.querySelector(".rewind-dialog-panel");
 				if (!dlg || dlg.querySelector(".rewind-dialog-status")) return null;
 				const confirmBtn = dlg.querySelector(".btn-primary");
-				if (!confirmBtn || confirmBtn.disabled) return null;
+				if (!confirmBtn || confirmBtn.disabled || document.activeElement !== confirmBtn) return null;
 				return {
 					fileCount: dlg.querySelectorAll(".rewind-file-item").length,
 					text: dlg.innerText,

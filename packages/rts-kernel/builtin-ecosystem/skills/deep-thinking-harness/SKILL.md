@@ -23,9 +23,9 @@ license: MIT
 1. 用 read_batch 一轮读契约、生产者、消费者和现有测试，写出字段从哪来、到哪去。
 2. 挑两个可区分的假设，使用 run_diagnostics 的最小定向检查淘汰一个。
 3. 用 edit 修改局部逻辑；跨模块契约用 patch_files 同步更新。
-4. 复查相邻入口。涉及界面时读取 wave1:runtime-browser；截图特有问题才调用 analyze_image。
+4. 复查相邻入口。涉及界面时读取 browser_verify；截图特有问题才调用 analyze_image。
 
-## 国产模型高发反模式清单
+## 回答边界与常见误区
 
 执行前逐项对照当前证据。
 
@@ -33,6 +33,9 @@ license: MIT
 - 先写长计划，却没给能判定对错的观察点。
 - 追求通用框架，让简单路径也承担额外模型调用。
 - 没读错误窗口便扩大 edit 范围，把旁支一起重写。
+
+只用 read 读取登记的 SKILL.md，不对技能目录运行 ls。
+视觉复核把 browser_verify 的 evidenceId 传给 analyze_image({ evidenceId, question })。
 
 ## 可执行检查
 
@@ -49,6 +52,6 @@ run_diagnostics({kind:"typecheck"})
 ## 交付收据模板
 
 - 结果：哪个契约发生了变化以及谁消费它。
-- 文件：[相对路径](相对路径)，说明入口与本轮改动。
+- 文件：按 file_link_base 生成的文件链接（file:///...），说明入口与本轮改动。
 - 实测：主路径、回退路径和未验证场景。
 - 未覆盖：具体条件与缺少的证据。

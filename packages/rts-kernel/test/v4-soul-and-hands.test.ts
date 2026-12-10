@@ -7,7 +7,21 @@ import { buildStaticSystemPrompt } from "../src/harness/cache-prompt-builder.ts"
 import { getPermissionTools } from "../src/harness/permission-policy.ts";
 import { fixture } from "./helpers/thread-review-fixture.ts";
 
-const safe = ["ask_user", "delete_thread", "list_threads", "rename_thread", "update_plan", "web_fetch", "web_search"];
+const safe = [
+	"archive_thread",
+	"ask_user",
+	"delete_thread",
+	"delete_threads",
+	"list_deleted_threads",
+	"list_thread_audit",
+	"list_threads",
+	"rename_thread",
+	"restore_thread",
+	"unarchive_thread",
+	"update_plan",
+	"web_fetch",
+	"web_search",
+];
 function script(...calls: { name: string; args: Record<string, unknown> }[]) {
 	let step = 0;
 	return () => calls[step++] ?? "这轮处理好了。";
@@ -106,7 +120,20 @@ describe("conversation style and capabilities", () => {
 				expect(f.rt.store.getThread(target)).toBeDefined();
 				expect(log.filter((e) => e.kind === "thread.deleted")).toHaveLength(0);
 			} else {
-				expect(res).toEqual({ deleted: true, threadId: target, deferred: false });
+				const trash = f.rt.store.listTrash().find((t) => t.threadId === target)!;
+				expect(res).toEqual({
+					deleted: true,
+					threadId: target,
+					deferred: false,
+					titleSnapshot: trash.title,
+					reason: null,
+					recoverableUntil: trash.recoverableUntil,
+					executed: true,
+					confirmedByUser: true,
+					cancelledBy: null,
+					chosenOptionId: "allow_once",
+					decisionId: card.decisionId,
+				});
 				expect(f.rt.store.getThread(target)).toBeUndefined();
 				expect(
 					log

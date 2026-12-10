@@ -31,7 +31,8 @@ export function normalizeInteractionStyle(value: unknown): InteractionStyle {
  * NEVER embed timestamps, workspace paths, git status, or mutable file snippets inside this system prompt!
  */
 export function buildStaticSystemPrompt(
-	options: ThreadPromptResources & {
+	options: Pick<ThreadPromptResources, "mcpServersSummary"> & {
+		skills?: readonly Pick<Skill, "name" | "disableModelInvocation">[];
 		strategy: ExecutionStrategy;
 		permissionLevel: PermissionLevel;
 		interactionStyle?: InteractionStyle;
@@ -122,7 +123,23 @@ This layer governs brisk, plain-spoken collaboration ONLY—it is strictly separ
 		? `\n\nAvailable skills: ${skillNames.join(", ")}. See the skill catalog in the workspace context for locations and instructions.`
 		: "";
 	const prefix = `Use tools within the assigned scope. Base claims on inspected evidence.${mcpSummaryText}${skillsText}`;
-	return `${prefix}\n\n${coreHeader}${interactionBlock}${strategyBlock}${permNote}`;
+	const companion =
+		style === "claude" && !options.isSubagent
+			? "先把难懂的词和报错自己嚼透，再用简单、细腻的大白话讲。动手前先想是不是真听懂了；有歧义就温和地问 1–2 轮。关键分歧用 " +
+				(allowPlanTool ? "ask_user 弹选择卡并给推荐项" : "简单的话确认选项") +
+				"，小改动已说清就动手。整理会话先提归档，或先预览清单再删，删后可从回收站找回。"
+			: "";
+	if (options.unbound)
+		return [
+			"你可以帮助整理会话、联网查询、更新计划和提问。",
+			skillNames?.includes("claude-gentle-companion") ? "Available skill: claude-gentle-companion." : "",
+			companion,
+			interactionBlock,
+			permNote,
+		]
+			.filter(Boolean)
+			.join("\n");
+	return `${prefix}\n\n${coreHeader}${companion ? "\n" + companion : ""}${interactionBlock}${strategyBlock}${permNote}`;
 }
 
 /**
@@ -215,6 +232,7 @@ export function formatSectorTurnEnvelope(options: {
 export function formatTurnEnvelope(params: {
 	userText: string;
 	workspaceName: string;
+	workspaceId?: string;
 	rootPath: string;
 	workingDir: string;
 	workspaceKind: "git" | "folder" | "unbound";
@@ -234,6 +252,7 @@ export function formatTurnEnvelope(params: {
 			prefixChunks.push(
 				[
 					`<workspace_context>`,
+					`workspace_id: ${params.workspaceId ?? "__unbound__"}`,
 					`mode: unbound_chat (no project folder bound; file and shell tools are disabled). 可以整理会话、联网查询、更新计划和提问。读写本地文件请先绑定项目目录。`,
 					`</workspace_context>`,
 				].join("\n"),
@@ -242,6 +261,7 @@ export function formatTurnEnvelope(params: {
 			const fileLinkBase = pathToFileURL(params.workingDir).href.replace(/\/+$/, "");
 			const metaLines = [
 				`<workspace_context>`,
+				...(params.workspaceId ? ["workspace_id: " + params.workspaceId] : []),
 				`workspace: ${params.workspaceName} (${params.workspaceKind}, sandbox_mode=${params.sandboxMode})`,
 				`project_root: ${params.rootPath}`,
 				`working_dir: ${params.workingDir}`,

@@ -24,10 +24,27 @@ export interface RuntimeMotionVisual {
 	frame1Path?: string;
 }
 
+export interface RuntimeInteractionCoverage {
+	candidateCount: number;
+	clickedCount: number;
+	skipped: Array<{ selector: string; label: string; reason: string }>;
+}
+
+export interface RuntimeIssueSummary {
+	ruleId: string;
+	severity: string;
+	summary: string;
+}
+
 export interface RuntimeVisualEvidence {
 	sourceKind: "redblue" | "browser_verify";
 	entryPath: string;
-	status: RedBlueCheckStatus | "passed" | "failed";
+	status: RedBlueCheckStatus | "passed" | "partial" | "failed";
+	verificationStatus?: "passed" | "partial" | "failed" | "unavailable";
+	timeoutPhase?: string;
+	probeRunId?: string;
+	interactionCoverage?: RuntimeInteractionCoverage;
+	issueSummaries?: RuntimeIssueSummary[];
 	reused: boolean;
 	durationMs?: number;
 	loadStatus: string;
@@ -204,16 +221,70 @@ function normalizeBrowserVerifyPayload(
 	}
 
 	if (viewports.length === 0 && !motion?.frame0Path && !motion?.frame1Path) return null;
-	const issues = Array.isArray(parsed.issues) ? parsed.issues : [];
+	const rawIssues = Array.isArray(parsed.issues) ? parsed.issues : [];
+	const issueSummaries: RuntimeIssueSummary[] = rawIssues
+		.filter((it): it is Record<string, unknown> => Boolean(it && typeof it === "object"))
+		.map((it) => ({
+			ruleId: typeof it.ruleId === "string" ? it.ruleId : "runtime-issue",
+			severity: typeof it.severity === "string" ? it.severity : "P1",
+			summary: typeof it.summary === "string" ? it.summary : "",
+		}));
+
+	const rawCoverage = parsed.interactionCoverage;
+	let interactionCoverage: RuntimeInteractionCoverage | undefined;
+	if (rawCoverage && typeof rawCoverage === "object" && !Array.isArray(rawCoverage)) {
+		const c = rawCoverage as Record<string, unknown>;
+		const skippedRaw = Array.isArray(c.skipped) ? c.skipped : [];
+		interactionCoverage = {
+			candidateCount: typeof c.candidateCount === "number" ? c.candidateCount : 0,
+			clickedCount: typeof c.clickedCount === "number" ? c.clickedCount : 0,
+			skipped: skippedRaw
+				.filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+				.map((s) => ({
+					selector: typeof s.selector === "string" ? s.selector : "",
+					label: typeof s.label === "string" ? s.label : "",
+					reason: typeof s.reason === "string" ? s.reason : "",
+				})),
+		};
+	}
+
 	const interactions = Array.isArray(parsed.interactions) ? parsed.interactions : [];
 	const noOpCount = interactions.filter(
 		(it) => it && typeof it === "object" && (it as { noOp?: unknown }).noOp === true,
 	).length;
 
+	const rawVerStatus = parsed.verificationStatus;
+	const verificationStatus =
+		rawVerStatus === "passed" ||
+		rawVerStatus === "partial" ||
+		rawVerStatus === "failed" ||
+		rawVerStatus === "unavailable"
+			? rawVerStatus
+			: undefined;
+
+	const timeoutPhase = typeof parsed.timeoutPhase === "string" && parsed.timeoutPhase ? parsed.timeoutPhase : undefined;
+	const probeRunId = typeof parsed.probeRunId === "string" && parsed.probeRunId ? parsed.probeRunId : undefined;
+
+	const derivedStatus: RuntimeVisualEvidence["status"] =
+		verificationStatus === "failed"
+			? "failed"
+			: verificationStatus === "partial"
+				? "partial"
+				: verificationStatus === "passed"
+					? "passed"
+					: rawIssues.length === 0
+						? "passed"
+						: "failed";
+
 	return {
 		sourceKind: "browser_verify",
 		entryPath: typeof parsed.entryPath === "string" && parsed.entryPath.trim() ? parsed.entryPath.trim() : "index.html",
-		status: issues.length === 0 ? "passed" : "failed",
+		status: derivedStatus,
+		...(verificationStatus ? { verificationStatus } : {}),
+		...(timeoutPhase ? { timeoutPhase } : {}),
+		...(probeRunId ? { probeRunId } : {}),
+		...(interactionCoverage ? { interactionCoverage } : {}),
+		...(issueSummaries.length > 0 ? { issueSummaries } : {}),
 		reused: Boolean(parsed.reused),
 		loadStatus: typeof parsed.loadStatus === "string" ? parsed.loadStatus : "loaded",
 		viewports,

@@ -363,6 +363,46 @@ export type ThreadSnapshot = Omit<KernelThreadSnapshot, "thread" | "messages" | 
 	observedDiff?: ThreadDiffFile[];
 };
 
+export interface ThreadTrashRecord {
+	threadId: string;
+	workspaceId: string;
+	title: string;
+	titleSnapshot?: string;
+	deletedAt: string;
+	recoverableUntil: string;
+}
+
+export interface ThreadAuditEntry {
+	id?: number;
+	threadId: string;
+	workspaceId?: string;
+	titleSnapshot?: string;
+	action: string;
+	reason?: string | null;
+	decisionId?: string | null;
+	chosenOptionId?: string | null;
+	createdAt: string;
+}
+
+export interface WorkspaceTempArtifact {
+	path: string;
+	bytes: number;
+	kind: "browser_profile" | "preview_image" | string;
+}
+
+export interface WorkspaceTempArtifactsResult {
+	artifacts: WorkspaceTempArtifact[];
+	totalBytes: number;
+}
+
+export interface WorkspaceTempArtifactsCleanResult {
+	dryRun: boolean;
+	executed: boolean;
+	receiptId?: string;
+	artifacts: WorkspaceTempArtifact[];
+	totalBytes: number;
+}
+
 export interface ToastItem {
 	id: string;
 	message: string;

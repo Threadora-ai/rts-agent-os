@@ -90,6 +90,30 @@ try {
 		"utf8",
 	);
 
+	writeFileSync(
+		join(siteDir, "animated-interactive.html"),
+		`<!doctype html><html><head><style>
+@keyframes glide { from { transform: translateX(0px); } to { transform: translateX(90px); } }
+#rider { animation: glide 0.8s linear infinite alternate; }
+</style></head><body style="padding:16px">
+<svg width="260" height="100" viewBox="0 0 260 100"><g id="rider"><circle cx="40" cy="50" r="18" fill="#f97316"/></g></svg>
+<button id="toggle" onclick="document.getElementById('status').textContent='fast'">切换</button>
+<button id="speed" onclick="this.dataset.mode='turbo';document.getElementById('status').dataset.speed='2x'">加速</button>
+<span id="status">normal</span>
+</body></html>`,
+		"utf8",
+	);
+
+	writeFileSync(
+		join(siteDir, "reset-skip-coverage.html"),
+		`<!doctype html><html><body style="padding:16px">
+<button id="countBtn" onclick="document.getElementById('cnt').textContent='1'">计数 +1</button>
+<button id="resetBtn">重置计数</button>
+<span id="cnt">0</span>
+</body></html>`,
+		"utf8",
+	);
+
 	const cases = [
 		{ id: "hidden-blank", entryFile: "hidden-blank.html", probeInteractions: false, probeMotion: false },
 		{ id: "dead-save-btn", entryFile: "dead-save-btn.html", probeInteractions: true, probeMotion: false },
@@ -98,6 +122,8 @@ try {
 		{ id: "moving-bike", entryFile: "moving-bike.html", probeInteractions: false, probeMotion: true, motionDelayMs: 320 },
 		{ id: "mobile-overflow-working", entryFile: "mobile-overflow-working.html", probeInteractions: true, probeMotion: false },
 		{ id: "theme-toggle", entryFile: "theme-toggle.html", probeInteractions: true, probeMotion: false },
+		{ id: "animated-interactive", entryFile: "animated-interactive.html", probeInteractions: true, probeMotion: true, motionDelayMs: 260 },
+		{ id: "reset-skip-coverage", entryFile: "reset-skip-coverage.html", probeInteractions: true, probeMotion: false },
 	];
 	writeFileSync(join(workDir, "cases.json"), JSON.stringify(cases, null, 2), "utf8");
 
@@ -167,7 +193,25 @@ try {
 	assert.equal(theme.interactions[0].stateChanged, true);
 	assert.equal(theme.interactions[0].noOp, false);
 
-	console.log("[verify:runtime-probe] All 7 Chromium runtime probe selftest assertions passed!");
+	// 8. Animated SVG/HTML + multiple buttons finish within budget without hidden-RAF stall
+	const animInt = byId.get("animated-interactive");
+	assert.equal(animInt.loadStatus, "loaded");
+	assert.equal(animInt.stages.navigate.status, "ok");
+	assert.equal(animInt.stages.viewports.status, "ok");
+	assert.equal(animInt.stages.motion.status, "ok");
+	assert.equal(animInt.stages.interactions.status, "ok");
+	assert.equal(animInt.interactions.length, 2);
+	assert.ok(animInt.interactions.every((i) => !i.noOp));
+	assert.ok(animInt.durationMs < 8000, `Expected animated-interactive duration < 8000ms, got ${animInt.durationMs}`);
+
+	// 9. Reset button filter surfaces in interactionCoverage.skipped
+	const resetCov = byId.get("reset-skip-coverage");
+	assert.equal(resetCov.interactionCoverage.candidateCount, 2);
+	assert.equal(resetCov.interactionCoverage.clickedCount, 1);
+	assert.equal(resetCov.interactionCoverage.skipped.length, 1);
+	assert.equal(resetCov.interactionCoverage.skipped[0].reason, "destructive_label_filtered");
+
+	console.log("[verify:runtime-probe] All 9 Chromium runtime probe selftest assertions passed!");
 } finally {
 	rmSync(workDir, { recursive: true, force: true });
 }

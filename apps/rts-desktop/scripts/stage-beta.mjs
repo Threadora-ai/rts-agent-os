@@ -131,7 +131,7 @@ writeFileSync(
 	"utf8",
 );
 
-for (const file of ["main.cjs", "kernel-host.cjs", "runtime-probe.cjs", "model-discovery.cjs", "preload.cjs", "vault.cjs"]) {
+for (const file of ["main.cjs", "kernel-host.cjs", "kernel-routes.cjs", "runtime-probe.cjs", "model-discovery.cjs", "preload.cjs", "vault.cjs"]) {
 	copyFileSync(join(appRoot, "electron", file), join(appStageDir, "electron", file));
 }
 copyFileSync(join(appRoot, "server", "kernel-entry.mjs"), join(appStageDir, "server", "kernel-entry.mjs"));

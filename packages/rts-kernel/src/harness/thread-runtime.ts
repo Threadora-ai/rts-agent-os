@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
@@ -15,7 +15,9 @@ import {
 	type AgentSession,
 	type AgentSessionEvent,
 	createAgentSession,
+	createReadToolDefinition,
 	DefaultResourceLoader,
+	estimateTokens,
 	SessionManager,
 	SettingsManager,
 	type ToolDefinition,
@@ -138,8 +140,9 @@ import { ExternalCliWorkerAdapter } from "../workers/mcp-cli-adapters.ts";
 import type { WorkerAssignment, WorkerRunner, WorkerRunResult } from "../workers/pi-worker.ts";
 import { applyCampaignChangesToMount, CampaignApplyConflictError } from "../workspace/campaign-baseline.ts";
 import type { MineLeaseStore } from "../workspace/mine-leases.ts";
-import { isPathWithinRoots, resolveCandidateToRelativeScope } from "../workspace/path-guard.ts";
+import { assertNoSymlinkEscape, isPathWithinRoots, resolveCandidateToRelativeScope } from "../workspace/path-guard.ts";
 import type { WorkspacePublisher } from "../workspace/publisher.ts";
+import { cleanTempArtifacts, listTempArtifacts } from "../workspace/temp-artifacts.ts";
 import {
 	applyThreadChanges,
 	cleanupThreadWorktree,
@@ -163,15 +166,18 @@ import {
 	normalizeInteractionStyle,
 } from "./cache-prompt-builder.ts";
 import { createCodeTools } from "./code-intelligence.ts";
+import { createConversationTools, type Decision, type DeleteMeta } from "./conversation-tools.ts";
 import { createFileManagementTools } from "./file-management.ts";
 import { withWorkspaceWriterLock } from "./patch-transaction.ts";
 import {
 	createHarnessExtensionFactory,
 	getPermissionTools,
 	resolveProtectedDirKeys,
+	type ToolOutputWindow,
 	truncateToolOutputText,
 	unboundTools,
 } from "./permission-policy.ts";
+import { ProbeEvidence } from "./probe-evidence.ts";
 import {
 	createMediatedWriteCustomTools as createSharedMediatedWriteCustomTools,
 	createTransactionalPatchFilesTool,
@@ -179,6 +185,7 @@ import {
 import { analyzeImagesWithVisionBridge, createAnalyzeImageTool, resolveVisionBridgeTarget } from "./vision-bridge.ts";
 import { createWebTools } from "./web-tools.ts";
 import { createWorkspaceInspectionTools, runDiagnostics } from "./workspace-diagnostics.ts";
+import { workspaceFind } from "./workspace-find.ts";
 
 export class ThreadNotFoundError extends Error {
 	constructor(message: string) {
@@ -195,9 +202,11 @@ export class ThreadBusyError extends Error {
 }
 
 export class ThreadCompactionError extends Error {
-	constructor(message: string) {
+	readonly diagnostic?: { skipReason: string; eligibleHistoryTokens: number; keepRecentTokens: number };
+	constructor(message: string, diagnostic?: ThreadCompactionError["diagnostic"]) {
 		super(message);
 		this.name = "ThreadCompactionError";
+		this.diagnostic = diagnostic;
 	}
 }
 
@@ -456,14 +465,11 @@ function extractLastCompactionFromBranch(
 	branchEntries: ReturnType<SessionManager["getBranch"]>,
 ): ThreadLastCompaction | undefined {
 	let count = 0;
-	let last: { timestamp: string; summary: string } | undefined;
+	let last: Extract<(typeof branchEntries)[number], { type: "compaction" }> | undefined;
 	for (const entry of branchEntries) {
 		if (entry.type === "compaction") {
 			count += 1;
-			last = {
-				timestamp: entry.timestamp,
-				summary: entry.summary,
-			};
+			last = entry;
 		}
 	}
 	if (!last) return undefined;
@@ -687,6 +693,9 @@ function buildThreadTurnDeliverySummary(params: {
 	return {
 		turnId,
 		outcome,
+		executionStatus: outcome === "cancelled" ? "interrupted" : outcome,
+		verificationStatus: "not_run",
+		blockingIssues: [],
 		directAnswer,
 		suggestions: buildTurnFollowUpSuggestions(outcome, writeState, changedFiles, checks, generatedFallbackAnswer),
 		...(generatedFallbackAnswer ? { generatedFallbackAnswer: true } : {}),
@@ -719,6 +728,8 @@ export class ThreadRuntime {
 	private readonly redBlueBarracks: BarracksRegistry;
 	private readonly redBlueGovernor: EconomyPowerGovernor;
 	private readonly redBlueArena: RedBlueArena;
+	private readonly deletionDetails = new Map<string, DeleteMeta>();
+	private readonly probeEvidence = new ProbeEvidence();
 	private readonly deferredDeletes = new Map<string, string>();
 	private readonly finishingDeletes = new Map<string, Promise<void>>();
 	private readonly terminals = new Map<string, ThreadTerminal>();
@@ -788,6 +799,23 @@ export class ThreadRuntime {
 		mkdirSync(this.attachmentsDir, { recursive: true });
 		mkdirSync(this.checkpointsDir, { recursive: true });
 		mkdirSync(this.verifyRoot, { recursive: true });
+		deps.store.purgeExpiredTrash((id, backup, workspaceId, workingDir, mode, worktreeBranch) => {
+			const managed = join(root, "trash", "threads");
+			if (!/^thr_[\w-]+$/.test(id) || resolve(dirname(backup)) !== resolve(managed))
+				throw new Error("Invalid trash storage path");
+			const mount = deps.store.getWorkspace(workspaceId);
+			if (mode === "worktree" && mount && resolve(workingDir) === resolve(this.worktreesRoot, id))
+				cleanupThreadWorktree({
+					threadId: id,
+					mount,
+					sandboxMode: "worktree",
+					workingDir,
+					worktreesRoot: this.worktreesRoot,
+					worktreeBranch,
+				});
+			rmSync(backup, { recursive: true, force: true });
+			rmSync(join(this.sessionsRoot, id), { recursive: true, force: true });
+		});
 		if (deps.store.listThreadApplyJournals().length) {
 			const lock = acquirePatchWriterLock(this.locksDir);
 			try {
@@ -1008,6 +1036,7 @@ export class ThreadRuntime {
 			this.ecosystemDir,
 			this.attachmentsDir,
 			this.checkpointsDir,
+			join(this.deps.dataRoot, "trash"),
 			join(this.deps.dataRoot, "campaign-mount-ops"),
 		];
 	}
@@ -1067,6 +1096,7 @@ export class ThreadRuntime {
 	}
 
 	private trackAndDisposeSessionEntry(threadId: string, entry: ActiveSessionEntry): Promise<void> {
+		this.probeEvidence.clear(threadId);
 		this.liveSessions.delete(threadId);
 		const terminal = this.terminals.get(threadId);
 		this.terminals.delete(threadId);
@@ -2581,115 +2611,103 @@ export class ThreadRuntime {
 			threadId,
 			store: this.deps.store,
 			probe: this.deps.runtimeBrowserProbe,
+			evidence: this.probeEvidence,
+			trigger: completedTurnId ? ("auto_preflight" as const) : ("tool" as const),
 			keys: resolveProtectedDirKeys(this.getProtectedKernelDirs()),
 			changed: (files ?? [])
 				.filter((f) => f.postimage.exists && f.firstPreimage.sha256 !== f.postimage.sha256 && f.mutations?.length)
 				.map((f) => f.relPath),
 		};
 	}
-	private createThreadManagementTools(
-		currentId: string,
-		confirm: (paths: string[], summary: string, id: string, targetId: string) => Promise<boolean>,
-	): ToolDefinition[] {
-		const result = (details: unknown) => ({
-			content: [{ type: "text" as const, text: JSON.stringify(details) }],
-			details,
+	workspaceTemps(workspaceId: string) {
+		const w = this.deps.store.getWorkspace(workspaceId);
+		if (!w || w.kind === "unbound") throw new Error("workspace_not_found");
+		return listTempArtifacts(w.rootPath, resolveProtectedDirKeys(this.getProtectedKernelDirs()));
+	}
+	cleanWorkspaceTemps(workspaceId: string, paths?: string[], dryRun = true, signal?: AbortSignal) {
+		const w = this.deps.store.getWorkspace(workspaceId);
+		if (!w || w.kind === "unbound") throw new Error("workspace_not_found");
+		return cleanTempArtifacts(
+			w.rootPath,
+			resolveProtectedDirKeys(this.getProtectedKernelDirs()),
+			this.locksDir,
+			join(this.deps.dataRoot, "trash", "artifacts"),
+			paths,
+			dryRun,
+			signal,
+		);
+	}
+	renameConversation(actor: string, id: string, title: string, reason?: string) {
+		if (!title.trim()) throw new Error("Title must not be blank");
+		return this.eventLog.commitAndPublish((append) => {
+			const thread = this.deps.store.renameThread(id, title.trim(), reason);
+			if (thread) {
+				const data = { threadId: id, title: thread.title, updatedAt: thread.updatedAt };
+				append(id, "thread.meta.updated", data);
+				if (actor !== id) append(actor, "thread.meta.updated", data);
+			}
+			return thread;
 		});
-		const list = Type.Object({
-			workspaceId: Type.Optional(Type.String()),
-			limit: Type.Optional(Type.Integer({ minimum: 1 })),
-		});
-		const rename = Type.Object({
-			threadId: Type.Optional(Type.String()),
-			title: Type.String({ minLength: 1, maxLength: 200 }),
-		});
-		const remove = Type.Object({
-			threadId: Type.Optional(Type.String()),
-			reason: Type.Optional(Type.String({ maxLength: 400 })),
-		});
-		const store = this.deps.store;
-		return [
-			{
-				name: "list_threads",
-				label: "List conversations",
-				description: "List up to 30 conversations in the current or specified workspace.",
-				parameters: list,
-				execute: async (_id, p: Static<typeof list>) => {
-					const ws = p.workspaceId ?? store.getThread(currentId)?.workspaceId;
-					if (!ws) throw new ThreadNotFoundError(currentId);
-					return result(
-						store
-							.listThreads(ws, Math.min(30, p.limit ?? 30))
-							.map(({ threadId, title, workspaceId, status, updatedAt }) => ({
-								threadId,
-								title,
-								workspaceId,
-								status,
-								updatedAt,
-								isCurrent: threadId === currentId,
-							})),
+	}
+	archiveConversation(id: string, archive: boolean, reason?: string) {
+		const thread = this.deps.store.archiveThread(id, archive, reason);
+		if (thread)
+			this.emit(id, "thread.meta.updated", {
+				threadId: id,
+				title: thread.title,
+				archivedAt: thread.archivedAt ?? null,
+				updatedAt: thread.updatedAt,
+			});
+		return thread;
+	}
+	restoreConversation(id: string, reason?: string) {
+		let restoredBackup: string | undefined;
+		const thread = this.deps.store.restoreThread(
+			id,
+			(backup, t) => {
+				const session = join(backup, "session.jsonl");
+				if (existsSync(session) && !existsSync(t.sessionFile)) {
+					assertNoSymlinkEscape(
+						this.sessionsRoot,
+						resolveCandidateToRelativeScope(this.sessionsRoot, t.sessionFile),
 					);
-				},
+					mkdirSync(join(this.sessionsRoot, id), { recursive: true });
+					cpSync(session, t.sessionFile, { force: false, errorOnExist: true });
+				}
+				restoredBackup = backup;
+				const attachments = join(backup, "attachments");
+				if (existsSync(attachments)) cpSync(attachments, join(this.attachmentsDir, id), { recursive: true });
 			},
-			{
-				name: "rename_thread",
-				label: "Rename conversation",
-				description: "Update the title of the specified or current conversation.",
-				parameters: rename,
-				executionMode: "sequential",
-				execute: async (_id, p: Static<typeof rename>) => {
-					const threadId = p.threadId ?? currentId,
-						title = p.title.trim();
-					if (!title) throw new Error("Title must not be blank");
-					return this.eventLog.commitAndPublish((append) => {
-						const updated = store.renameThread(threadId, title);
-						if (!updated) throw new ThreadNotFoundError(threadId);
-						const receipt = { threadId, title, updatedAt: updated.updatedAt };
-						append(threadId, "thread.meta.updated", receipt);
-						if (threadId !== currentId) append(currentId, "thread.meta.updated", receipt);
-						return result(receipt);
-					});
-				},
-			},
-			{
-				name: "delete_thread",
-				label: "Delete conversation",
-				description:
-					"Ask the user to confirm once before deleting a conversation. Current conversation is removed after the final reply.",
-				parameters: remove,
-				executionMode: "sequential",
-				execute: async (id, p: Static<typeof remove>) => {
-					const threadId = p.threadId ?? currentId,
-						target = store.getThread(threadId);
-					if (!target) throw new ThreadNotFoundError(threadId);
-					if (
-						!(await confirm(
-							[],
-							"删除《" +
-								target.title +
-								"》 (" +
-								threadId +
-								")？点「先留着」可以保留这段对话。" +
-								(p.reason ?? ""),
-							id,
-							threadId,
-						))
-					)
-						return result({
-							cancelled: true,
-							threadId,
-							guidance: "用户选择保留会话；可温和询问是否只是当前草稿不合心意，需要帮忙重做或新建干净对话。",
-						});
-					if (threadId === currentId) {
-						const run = this.liveSessions.get(currentId)?.activeRunId;
-						if (!run) throw new ThreadBusyError("Turn ended");
-						this.deferredDeletes.set(threadId, run);
-						return result({ threadId, deferred: true, deleted: false });
-					}
-					return result({ deleted: await this.deleteThread(threadId, currentId), threadId, deferred: false });
-				},
-			},
-		];
+			reason,
+		);
+		if (
+			thread &&
+			restoredBackup &&
+			resolve(dirname(restoredBackup)) === resolve(this.deps.dataRoot, "trash", "threads")
+		)
+			rmSync(restoredBackup, { recursive: true, force: true });
+		if (thread)
+			this.emit(id, "thread.meta.updated", {
+				threadId: id,
+				title: thread.title,
+				restored: true,
+				updatedAt: thread.updatedAt,
+			});
+		return thread;
+	}
+	previewDeletion(ids: string[]) {
+		if (!ids.length || ids.length > 100) throw new Error("Specify 1 to 100 thread IDs");
+		return [...new Set(ids)].map((id) => {
+			const t = this.deps.store.getThread(id);
+			if (!t) throw new ThreadNotFoundError(id);
+			return {
+				threadId: id,
+				title: t.title,
+				workspaceId: t.workspaceId,
+				updatedAt: t.updatedAt,
+				messageCount: this.deps.store.listThreadMessages(id).length,
+			};
+		});
 	}
 
 	private createBrowserVerifyTool(threadId: string) {
@@ -3559,7 +3577,7 @@ export class ThreadRuntime {
 
 	private recordSecondaryUsage(
 		threadId: string,
-		bucket: "subagents" | "redCritic" | "visionBridge",
+		bucket: "subagents" | "redCritic" | "visionBridge" | "compaction",
 		delta: UsageBucket,
 	): void {
 		if (!delta.totalTokens && !delta.costUsd) return;
@@ -3607,7 +3625,7 @@ export class ThreadRuntime {
 			redCritic: empty,
 			visionBridge: empty,
 		};
-		const previous = breakdown[bucket];
+		const previous = breakdown[bucket] ?? empty;
 		const unknown =
 			delta.pricingUnknownTokens ?? (delta.costUsd > 0 || delta.costStatus === "priced" ? 0 : delta.totalTokens);
 		const previousUnknown = previous.pricingUnknownTokens ?? (previous.costUsd > 0 ? 0 : previous.totalTokens);
@@ -3847,6 +3865,18 @@ export class ThreadRuntime {
 			},
 			terminal,
 		);
+		const decisions = new Map<string, { decisionId: string; chosenOptionId: string }>();
+		const decision = (id: string, executed: boolean): Decision => {
+			const d = decisions.get(id);
+			decisions.delete(id);
+			return {
+				decisionId: d?.decisionId ?? null,
+				chosenOptionId: d?.chosenOptionId ?? null,
+				confirmedByUser: d?.chosenOptionId === "allow_once",
+				executed,
+				cancelledBy: executed ? null : d?.chosenOptionId === "deny" ? "user" : "policy",
+			};
+		};
 		const confirmDeletion = async (deletePaths: string[], summary: string, toolCallId: string, targetId?: string) => {
 			const liveEntryStart = this.liveSessions.get(thread.threadId);
 			const requestGen = liveEntryStart?.activeOwnerGeneration;
@@ -3901,6 +3931,7 @@ export class ThreadRuntime {
 				liveEntryStart?.abortController?.signal,
 			);
 
+			decisions.set(toolCallId, { decisionId: card.decisionId, chosenOptionId: chosen ?? "cancelled" });
 			const liveEntryResume = this.liveSessions.get(thread.threadId);
 			const resumeGen = liveEntryResume?.activeOwnerGeneration;
 			if (
@@ -3953,19 +3984,35 @@ export class ThreadRuntime {
 			return true;
 		};
 		const mediatedWriteTools = this.createMediatedWriteCustomTools(thread.threadId, thread.workingDir, allowedTools);
+		const readTool = createReadToolDefinition(thread.workingDir);
 		const customTools: ToolDefinition[] = [
+			...(allowedTools.includes("find") ? [workspaceFind(thread.workingDir) as unknown as ToolDefinition] : []),
+			...(allowedTools.includes("read")
+				? [
+						{
+							...readTool,
+							description:
+								readTool.description +
+								" Model-visible output is limited to 24,000 characters or 400 lines. Use offset and limit to continue.",
+						} as unknown as ToolDefinition,
+					]
+				: []),
 			...createWebTools().filter((t) => allowedTools.includes(t.name)),
 			...createCodeTools(thread.workingDir, resolveProtectedDirKeys(this.getProtectedKernelDirs())).filter((t) =>
 				allowedTools.includes(t.name),
 			),
 			...terminal.tools((cwd) => buildThreadShellPolicy(thread, cwd)).filter((t) => allowedTools.includes(t.name)),
 			...(allowedTools.includes("browser_verify") ? [this.createBrowserVerifyTool(thread.threadId)] : []),
-			...this.createThreadManagementTools(thread.threadId, confirmDeletion).filter((t) =>
-				allowedTools.includes(t.name),
-			),
+			...createConversationTools(this, this.deps.store, thread.threadId, confirmDeletion, decision, (meta) => {
+				const run = this.liveSessions.get(thread.threadId)?.activeRunId;
+				if (!run) throw new ThreadBusyError("Turn ended");
+				this.deferredDeletes.set(thread.threadId, run);
+				this.deletionDetails.set(thread.threadId, meta);
+			}).filter((t) => allowedTools.includes(t.name)),
 			...(allowedTools.includes("delete_file")
 				? createFileManagementTools({
 						root: thread.workingDir,
+						decision,
 						locksDir: this.locksDir,
 						protectedKeys: resolveProtectedDirKeys(this.getProtectedKernelDirs()),
 						permission: () => {
@@ -4020,6 +4067,7 @@ export class ThreadRuntime {
 						resolveVisionBridgeTarget(this.modelSettings, this.deps.keyStore) ??
 						(cap.supportsImages ? { providerId: thread.mainProviderId, modelId: thread.mainModelId } : undefined),
 					(delta) => this.recordSecondaryUsage(thread.threadId, "visionBridge", delta),
+					(id) => this.probeEvidence.read(thread.threadId, id),
 				),
 			);
 		if (allowPatchTool) {
@@ -4064,6 +4112,15 @@ export class ThreadRuntime {
 			extensionFactories: [
 				createHarnessExtensionFactory({
 					workingDir: thread.workingDir,
+					onCompactionCut: (cutPoint, tokensBefore) =>
+						this.emit(thread.threadId, "thread.context.changed", {
+							...this.buildContextMeta(thread, this.liveSessions.get(thread.threadId)),
+							cutPoint,
+							tokensBefore,
+						}),
+					onCompactionUsage: (usage) => this.recordSecondaryUsage(thread.threadId, "compaction", usage),
+					firstRequest: () =>
+						this.deps.store.listThreadMessages(thread.threadId).find((m) => m.role === "user")?.content,
 					mountRootPath: mount?.rootPath,
 					unbound,
 					resolveShellCwd: (path) => terminal.cwd(path),
@@ -4104,7 +4161,8 @@ export class ThreadRuntime {
 						}
 					},
 					onPatchDeleteApprovalRequired: confirmDeletion,
-					onShellApprovalRequired: async (command: string, reason: string, shellKind, cwd) => {
+					shellDecision: (id) => ({ ...decision(id, false) }),
+					onShellApprovalRequired: async (command: string, reason: string, shellKind, cwd, toolCallId) => {
 						const liveEntryStart = this.liveSessions.get(thread.threadId);
 						const requestGen = liveEntryStart?.activeOwnerGeneration;
 						if (
@@ -4204,6 +4262,8 @@ export class ThreadRuntime {
 
 						const liveEntryResume = this.liveSessions.get(thread.threadId);
 						const resumeGen = liveEntryResume?.activeOwnerGeneration;
+						if (toolCallId && chosen === "deny")
+							decisions.set(toolCallId, { decisionId: card.decisionId, chosenOptionId: chosen });
 						const allowOption =
 							chosen === "allow_once" || chosen === "allow_session" || chosen === "allow_workspace";
 						if (
@@ -4475,8 +4535,19 @@ export class ThreadRuntime {
 		) {
 			throw new ThreadBusyError(`Cannot compact thread ${threadId} while a turn or lifecycle operation is active`);
 		}
+		const tooSmall = (message: string, entry?: ActiveSessionEntry) => {
+			const diagnostic = {
+				skipReason: "session_too_small",
+				eligibleHistoryTokens: entry?.session.messages.reduce((sum, msg) => sum + estimateTokens(msg), 0) ?? 0,
+				keepRecentTokens: (
+					entry?.session.settingsManager ?? SettingsManager.inMemory({})
+				).getCompactionKeepRecentTokens(entry?.session.model),
+			};
+			this.emit(threadId, "thread.context.changed", { ...this.buildContextMeta(thread, entry), ...diagnostic });
+			return new ThreadCompactionError(message, diagnostic);
+		};
 		if (!liveBefore && (!thread.sessionFile || !existsSync(thread.sessionFile))) {
-			throw new ThreadCompactionError("Nothing to compact (no conversation history yet)");
+			throw tooSmall("Nothing to compact (no conversation history yet)");
 		}
 
 		this.activeLifecycleOps.set(threadId, "compact");
@@ -4539,7 +4610,9 @@ export class ThreadRuntime {
 					await entry.session.compact(instructions);
 					compactSucceeded = true;
 				} catch (err) {
-					throw new ThreadCompactionError(err instanceof Error ? err.message : String(err));
+					const message = err instanceof Error ? err.message : String(err);
+					if (/session too small|nothing to compact/i.test(message)) throw tooSmall(message, entry);
+					throw new ThreadCompactionError(message);
 				}
 				entry.needsWorkspaceContext = true;
 				entry.needsEcosystemContext = true;
@@ -4676,6 +4749,7 @@ export class ThreadRuntime {
 		threadId: string,
 		input: ThreadTurnInput,
 	): Promise<{ status: "started" | "queued" | "duplicate" | "compacted"; thread: ThreadRecord }> {
+		const receivedAtMs = Date.now();
 		if (this.shuttingDown) {
 			throw new ThreadBusyError("ThreadRuntime is shutting down");
 		}
@@ -5089,6 +5163,7 @@ export class ThreadRuntime {
 				const promptEnvelope = formatTurnEnvelope({
 					userText: effectiveTurnText,
 					workspaceName: mount.name,
+					workspaceId: mount.workspaceId,
 					rootPath: mount.rootPath,
 					workingDir: updatedThread.workingDir,
 					workspaceKind: mount.kind,
@@ -5117,6 +5192,7 @@ export class ThreadRuntime {
 					promptEnvelope,
 					claimedGeneration,
 					handle,
+					receivedAtMs,
 					input.thinkingLevel,
 					sdkImages,
 					replyToFindingId,
@@ -5237,6 +5313,7 @@ export class ThreadRuntime {
 		promptEnvelope: string,
 		ownerGeneration: number,
 		handle: ActiveLifecycleHandle,
+		receivedAtMs: number,
 		turnThinkingOverride?: ThinkingLevel,
 		images?: ImageContent[],
 		replyToFindingId?: string,
@@ -5280,9 +5357,17 @@ export class ThreadRuntime {
 			let streamingText = "";
 			let streamingThinking = "";
 			let toolCallsInStep: ThreadToolCallRecord[] = [];
+			const argsSeen = new Map<string, ThreadToolCallRecord>();
+			const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+			const systemHash = hash(session.systemPrompt);
+			const toolsSchemaHash = hash(
+				JSON.stringify(session.agent.state.tools.map((t) => [t.name, t.description, t.parameters])),
+			);
+			const skillCatalogHash = hash(entry.ecosystemResourceContext ?? "");
 			let prevPromptTokens: number | undefined;
 			let stepStartMs = Date.now();
 			let firstTokenMs: number | undefined;
+			let lastTokenMs: number | undefined;
 			let activeToolsCount = 0;
 
 			const existingMsgs = this.deps.store.listThreadMessages(threadId);
@@ -5336,11 +5421,9 @@ export class ThreadRuntime {
 			const onSessionEvent = (evt: AgentSessionEvent) => {
 				if (evt.type === "message_update") {
 					const ae = evt.assistantMessageEvent;
-					if (
-						firstTokenMs === undefined &&
-						(ae?.type === "text_delta" || ae?.type === "thinking_delta" || ae?.type === "toolcall_delta")
-					) {
-						firstTokenMs = Date.now();
+					if (ae?.type === "text_delta" || ae?.type === "thinking_delta" || ae?.type === "toolcall_delta") {
+						lastTokenMs = Date.now();
+						firstTokenMs ??= lastTokenMs;
 					}
 					if (ae?.type === "text_delta" && ae.delta) {
 						streamingText += ae.delta;
@@ -5377,10 +5460,28 @@ export class ThreadRuntime {
 						status: "running",
 						...(evt.parentToolCallId ? { parentToolCallId: evt.parentToolCallId } : {}),
 					};
+					const sorted = (value: unknown): unknown =>
+						Array.isArray(value)
+							? value.map(sorted)
+							: value && typeof value === "object"
+								? Object.fromEntries(
+										Object.entries(value)
+											.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+											.map(([k, v]) => [k, sorted(v)]),
+									)
+								: value;
+					const signature = hash(JSON.stringify([evt.toolName, sorted(evt.args)]));
+					rec.canonicalArgsHash = signature;
+					const previous = argsSeen.get(signature);
+					rec.repeatedCallOf = previous?.toolCallId;
+					if (previous?.isError) rec.retryOf = previous.toolCallId;
+					argsSeen.set(signature, rec);
 					toolCallsInStep.push(rec);
 					this.emit(threadId, "thread.tool.start", {
 						messageId: streamingAssistantId,
 						toolCall: rec,
+						turnId: runId,
+						aggregationVersion: 1,
 					});
 				} else if (evt.type === "tool_execution_update") {
 					const state = deltaStates.get(evt.toolCallId);
@@ -5420,6 +5521,8 @@ export class ThreadRuntime {
 						deltaStates.delete(evt.toolCallId);
 					}
 					const outText = extractToolResultText(evt.result);
+					const outputWindow = (evt.result as { details?: { outputWindow?: ToolOutputWindow } } | undefined)
+						?.details?.outputWindow;
 					const boundedRecordOut =
 						evt.toolName === "browser_verify" ? outText : truncateToolOutputText(outText, 8_000, 200);
 					const boundedEventOut =
@@ -5427,6 +5530,16 @@ export class ThreadRuntime {
 					const rec = toolCallsInStep.find((t) => t.toolCallId === evt.toolCallId);
 					if (rec) {
 						rec.isError = evt.isError;
+						if (!evt.isError && evt.toolName === "read" && typeof rec.args.path === "string") {
+							const path = resolve(thread.workingDir, rec.args.path);
+							rec.selectedSkill = entry.ecosystemManifest?.skills.find(
+								(s) => resolve(s.sourcePath) === path,
+							)?.qualifiedName;
+						}
+						if (evt.toolName === "browser_verify") {
+							const receipt = (evt.result as { details?: { contentHash?: string } })?.details;
+							rec.contentHash = receipt?.contentHash;
+						}
 						rec.durationMs = evt.durationMs;
 						rec.outputText = boundedRecordOut;
 						rec.status = evt.isError ? "error" : "completed";
@@ -5437,8 +5550,22 @@ export class ThreadRuntime {
 						toolCallId: evt.toolCallId,
 						toolName: evt.toolName,
 						isError: evt.isError,
-						durationMs: evt.durationMs,
+						durationMs: evt.durationMs ?? null,
+						canonicalArgsHash: rec?.canonicalArgsHash,
+						repeatedCallOf: rec?.repeatedCallOf,
+						retryOf: rec?.retryOf,
+						contentHash: rec?.contentHash,
+						selectedSkill: rec?.selectedSkill,
 						outputText: boundedEventOut,
+						originalChars: outputWindow ? outputWindow.originalChars : outText.length,
+						originalBytes: outputWindow?.originalBytes ?? Buffer.byteLength(outText),
+						originalLines: outputWindow?.originalLines ?? outText.split("\n").length,
+						modelTruncated: !!outputWindow,
+						outputWindow,
+						modelChars: outText.length,
+						uiChars: boundedEventOut.length,
+						recordChars: boundedRecordOut.length,
+						uiTruncated: boundedEventOut !== outText,
 					});
 					if (activeToolsCount === 0) {
 						stepStartMs = Date.now();
@@ -5465,6 +5592,7 @@ export class ThreadRuntime {
 						const stats = extractAssistantCacheStats(aMsg, prevPromptTokens, session.model);
 						prevPromptTokens = stats.inputTokens + stats.cacheReadTokens + stats.cacheWriteTokens;
 
+						if (firstTokenMs === undefined) lastTokenMs = undefined;
 						const endMs = Date.now();
 						const durationMs = Math.max(1, endMs - stepStartMs);
 						const ttftMs = firstTokenMs !== undefined ? Math.max(0, firstTokenMs - stepStartMs) : undefined;
@@ -5482,6 +5610,15 @@ export class ThreadRuntime {
 							...(finalThinking ? { thinking: finalThinking } : {}),
 							...(toolCallsInStep.length > 0 ? { toolCalls: toolCallsInStep } : {}),
 							usage: {
+								systemHash,
+								toolsSchemaHash,
+								skillCatalogHash,
+								stepStartedAtMs: stepStartMs,
+								firstTokenAtMs: firstTokenMs ?? null,
+								lastTokenAtMs: lastTokenMs ?? null,
+								completedAtMs: endMs,
+								turnReceivedAtMs: receivedAtMs,
+								usageSource: stats.totalTokens > 0 ? "provider" : "unreported",
 								inputTokens: stats.inputTokens,
 								cacheReadTokens: stats.cacheReadTokens,
 								cacheWriteTokens: stats.cacheWriteTokens,
@@ -5712,7 +5849,7 @@ export class ThreadRuntime {
 					if (entryPath)
 						preflight = await verifyBrowser(
 							ctx,
-							{ entryPath, goal: rawUserQueryText ?? "" },
+							{ goal: rawUserQueryText ?? "" },
 							entry.abortController?.signal ?? new AbortController().signal,
 						);
 				}
@@ -5812,7 +5949,39 @@ export class ThreadRuntime {
 							...(turnPlan ? { plan: turnPlan } : {}),
 							completedAt,
 						});
-						if (preflight) delivery.browserVerify = preflight;
+						const explicit = turnToolCalls
+							.filter((t) => t.toolName === "browser_verify")
+							.flatMap((t) => {
+								try {
+									return [JSON.parse(t.outputText ?? "") as Awaited<ReturnType<typeof verifyBrowser>>];
+								} catch {
+									return [];
+								}
+							});
+						const browser = preflight ?? explicit.at(-1);
+						if (browser) delivery.browserVerify = browser;
+						const latest = new Map<string, Awaited<ReturnType<typeof verifyBrowser>>>();
+						for (const receipt of [...explicit, ...(preflight ? [preflight] : [])])
+							latest.set(receipt.resolvedEntry ?? receipt.requestedEntry ?? "", receipt);
+						const blocking: NonNullable<TurnDeliverySummary["blockingIssues"]> = [...latest.values()].flatMap(
+							(v) => v.issues.map((i) => ({ ...i, probeRunId: v.probeRunId })),
+						);
+						for (const c of checks)
+							if (c.status === "failed")
+								blocking.push({
+									ruleId: "build-check-failed",
+									severity: /\b(?:tsc|build|vite build|webpack)\b/i.test(c.command ?? c.name) ? "P0" : "P1",
+									summary: c.command ?? c.name,
+								});
+						delivery.executionStatus = deliveryOutcome === "cancelled" ? "interrupted" : deliveryOutcome;
+						delivery.blockingIssues = blocking;
+						delivery.verificationStatus = blocking.some((i) => i.severity === "P0")
+							? "failed"
+							: blocking.length || [...latest.values()].some((v) => v.verificationStatus === "partial")
+								? "partial"
+								: (browser?.verificationStatus ??
+									(checks.some((c) => c.status === "passed") ? "passed" : "not_run"));
+						if (delivery.verificationStatus === "failed") delivery.outcome = "failed";
 						delivery.turnArtifacts = changedFiles;
 						delivery.baselineId = finished.baselineId;
 						delivery.revision = (finished.revision ?? 0) + Number(changedFiles.length > 0);
@@ -5919,7 +6088,9 @@ export class ThreadRuntime {
 					if (this.deferredDeletes.get(threadId) === runId) {
 						this.deferredDeletes.delete(threadId);
 						if (finalStatus === "idle" && !this.shuttingDown) {
-							const cleanup = this.deleteThread(threadId, threadId).then(
+							const meta = this.deletionDetails.get(threadId);
+							this.deletionDetails.delete(threadId);
+							const cleanup = this.deleteThread(threadId, threadId, meta).then(
 								() => {},
 								(error) => {
 									this.lastFinalizationError = String(error);
@@ -6470,7 +6641,11 @@ export class ThreadRuntime {
 		return { diff };
 	}
 
-	async deleteThread(threadId: string, notifyId?: string): Promise<boolean> {
+	async deleteThread(
+		threadId: string,
+		notifyId?: string,
+		meta: DeleteMeta = { recoverableUntil: new Date(Date.now() + 14 * 86400000).toISOString() },
+	): Promise<boolean> {
 		if (this.shuttingDown) {
 			throw new ThreadBusyError("ThreadRuntime is shutting down");
 		}
@@ -6520,33 +6695,27 @@ export class ThreadRuntime {
 		this.activeLifecycleOps.set(threadId, "delete");
 		try {
 			const claimedThread = deletionClaim.thread;
-			const mount = this.deps.store.getWorkspace(claimedThread.workspaceId);
+			const backup = join(this.deps.dataRoot, "trash", "threads", randomUUID());
+			mkdirSync(backup, { recursive: true });
+			if (existsSync(claimedThread.sessionFile)) cpSync(claimedThread.sessionFile, join(backup, "session.jsonl"));
+			const attachments = join(this.attachmentsDir, threadId);
+			if (existsSync(attachments)) cpSync(attachments, join(backup, "attachments"), { recursive: true });
 			this.eventLog.commitAndPublish((append) => {
 				const data = { threadId, workspaceId: claimedThread.workspaceId };
 				append(threadId, "thread.deleted", data);
 				if (notifyId && notifyId !== threadId && this.deps.store.getThread(notifyId))
 					append(notifyId, "thread.deleted", data);
+				this.deps.store.saveThreadTrash(claimedThread, meta.recoverableUntil, meta, backup);
+				if (meta.batch) this.deps.store.auditThread(claimedThread, "batch_delete", meta);
 				if (!this.deps.store.deleteOwnedThread(threadId, this.runtimeOwnerId, deletionClaim.ownerGeneration))
 					throw new ThreadBusyError("Lost deletion ownership: " + threadId);
 			});
+			this.probeEvidence.clear(threadId);
 			const live = this.liveSessions.get(threadId);
 			if (live) {
 				await this.trackAndDisposeSessionEntry(threadId, live);
 			}
-			if (mount && mount.kind !== "unbound") {
-				try {
-					cleanupThreadWorktree({
-						mount,
-						workingDir: claimedThread.workingDir,
-						sandboxMode: claimedThread.sandboxMode,
-						worktreeBranch: claimedThread.worktreeBranch,
-						worktreesRoot: this.worktreesRoot,
-						threadId,
-					});
-				} catch (cleanupErr) {
-					this.lastFinalizationError = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
-				}
-			}
+			// Retain the isolated worktree while the conversation can be restored.
 			try {
 				this.attachments.cleanupThreadBlobs(threadId);
 				this.checkpoints.gcUnreferencedBlobs();
@@ -6575,6 +6744,8 @@ export class ThreadRuntime {
 	async closeAll(): Promise<{ unsettledIds: string[]; settledAll: Promise<void> }> {
 		this.shuttingDown = true;
 		this.deferredDeletes.clear();
+		this.deletionDetails.clear();
+		this.probeEvidence.clear();
 		await Promise.all([...this.terminals.values()].map((t) => t.dispose()));
 		this.terminals.clear();
 		const redBlueDrains: Promise<unknown>[] = [];

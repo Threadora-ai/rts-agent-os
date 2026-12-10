@@ -172,6 +172,9 @@ export interface TurnFollowUpSuggestion {
 }
 
 export interface TurnDeliverySummary {
+	executionStatus?: "completed" | "partial" | "failed" | "interrupted";
+	verificationStatus?: "passed" | "partial" | "failed" | "not_run";
+	blockingIssues?: Array<{ ruleId: string; severity: string; summary: string; probeRunId?: string }>;
 	browserVerify?: Record<string, unknown>;
 	baselineId?: string;
 	revision?: number;
@@ -642,6 +645,9 @@ export interface VerificationFinding {
 }
 
 export type {
+	ProbeInteractionCoverage,
+	ProbeStageMetric,
+	ProbeStageStatus,
 	RuntimeBrowserProbe,
 	RuntimeBrowserProbeInput,
 	RuntimeBrowserProbeResult,
@@ -944,7 +950,9 @@ export interface UsageBucket {
 export interface ThreadUsageSummary {
 	costStatus?: "priced" | "partial" | "unknown";
 	pricingUnknownTokens?: number;
-	usageBreakdown?: Record<"main" | "subagents" | "redCritic" | "visionBridge", UsageBucket>;
+	usageBreakdown?: Record<"main" | "subagents" | "redCritic" | "visionBridge", UsageBucket> & {
+		compaction?: UsageBucket;
+	};
 	turns: number;
 	userTurns?: number;
 	assistantSteps?: number;
@@ -964,6 +972,11 @@ export interface ThreadUsageSummary {
 }
 
 export interface ThreadToolCallRecord {
+	canonicalArgsHash?: string;
+	retryOf?: string;
+	repeatedCallOf?: string;
+	selectedSkill?: string;
+	contentHash?: string;
 	toolCallId: string;
 	toolName: string;
 	args: Record<string, unknown>;
@@ -1009,6 +1022,15 @@ export interface ThreadMessageRecord {
 	toolCalls?: ThreadToolCallRecord[];
 	delivery?: TurnDeliverySummary;
 	usage?: {
+		systemHash?: string;
+		toolsSchemaHash?: string;
+		skillCatalogHash?: string;
+		stepStartedAtMs?: number;
+		firstTokenAtMs?: number | null;
+		lastTokenAtMs?: number | null;
+		completedAtMs?: number;
+		turnReceivedAtMs?: number;
+		usageSource?: string;
 		inputTokens: number;
 		cacheReadTokens: number;
 		cacheWriteTokens: number;
@@ -1152,6 +1174,7 @@ export interface RuntimeModelSettings {
 }
 
 export interface ThreadRecord extends RedCriticOverrides {
+	archivedAt?: string;
 	baselineId?: string;
 	criticProviderId?: string;
 	criticModelId?: string;

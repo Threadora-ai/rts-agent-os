@@ -167,7 +167,7 @@ describe("Sprint C tools and receipts", () => {
 				"触发条件",
 				"不适用情形",
 				"最小执行步骤与工具顺序",
-				"国产模型高发反模式清单",
+				"回答边界与常见误区",
 				"可执行检查",
 				"交付收据模板",
 			])
@@ -177,14 +177,7 @@ describe("Sprint C tools and receipts", () => {
 					expect(body).toContain(marker);
 				continue;
 			}
-			for (const tool of [
-				"read_batch",
-				"run_diagnostics",
-				"edit",
-				"patch_files",
-				"wave1:runtime-browser",
-				"analyze_image",
-			])
+			for (const tool of ["read_batch", "run_diagnostics", "edit", "patch_files", "browser_verify", "analyze_image"])
 				expect(body).toContain(tool);
 		}
 		const prompt = buildStaticSystemPrompt({
@@ -195,7 +188,7 @@ describe("Sprint C tools and receipts", () => {
 		});
 		// Keyed by exact UTF-8 bytes. A changed prompt requires a fresh official tokenizer measurement.
 		const measured: Record<string, number> = {
-			"25db294e879fadef7066608630dba944ea3446cad7bba85d16a0274c04bcb9bb": 783,
+			"755db8c6a96240b9f9629e344f1869d4262c4b42861b870392c1caaf9b8328a5": 866,
 		};
 		expect(measured[sha(prompt)]).toBeLessThanOrEqual(1200);
 	});

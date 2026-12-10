@@ -1012,9 +1012,20 @@ export function App() {
 		};
 
 		const applyMetaUpdated = (data: unknown, fallbackThreadId: string, eventAt: string) => {
-			const meta = data as { threadId?: string; title?: string; updatedAt?: string } | undefined;
+			const meta = data as { threadId?: string; title?: string; updatedAt?: string; archivedAt?: string | null } | undefined;
 			const targetId = meta?.threadId || fallbackThreadId;
 			if (!targetId) return;
+			if (typeof meta?.archivedAt === "string" && meta.archivedAt) {
+				void syncDeletedThreadLocally(targetId);
+				return;
+			}
+			if (meta?.archivedAt === null) {
+				void desktopApi
+					.listThreads()
+					.then((res) => setThreads(res.threads))
+					.catch(() => {});
+				return;
+			}
 			setThreads((prev) =>
 				prev.map((t) =>
 					t.threadId === targetId
@@ -1045,7 +1056,7 @@ export function App() {
 				} else if ((evt.kind as string) === "thread.deleted") {
 					const del = evt.data as { threadId?: string } | undefined;
 					void syncDeletedThreadLocally(del?.threadId || evt.threadId);
-					pushToast("已按你的要求清理该会话", "ok");
+					pushToast("会话已移入回收站（14 天内可随时恢复）", "ok");
 				}
 				return;
 			}
@@ -1537,7 +1548,7 @@ export function App() {
 				case "thread.deleted": {
 					const del = evt.data as { threadId?: string } | undefined;
 					void syncDeletedThreadLocally(del?.threadId || evt.threadId);
-					pushToast("已按你的要求清理该会话", "ok");
+					pushToast("会话已移入回收站（14 天内可随时恢复）", "ok");
 					break;
 				}
 			}
@@ -2112,6 +2123,43 @@ export function App() {
 		try {
 			await desktopApi.deleteThread(threadId);
 			await syncDeletedThreadLocally(threadId);
+			pushToast("会话已移入回收站（14 天内可随时恢复）", "ok");
+		} catch (err) {
+			setBannerError(err instanceof Error ? err.message : String(err));
+		}
+	};
+
+	const handleArchiveThread = async (threadId: string) => {
+		try {
+			await desktopApi.archiveThread(threadId);
+			await syncDeletedThreadLocally(threadId);
+			pushToast("已归档到收纳箱，随时可还原", "ok");
+		} catch (err) {
+			setBannerError(err instanceof Error ? err.message : String(err));
+		}
+	};
+
+	const handleUnarchiveThread = async (threadId: string) => {
+		try {
+			await desktopApi.unarchiveThread(threadId);
+			const res = await desktopApi.listThreads();
+			setThreads(res.threads);
+			setAppMode("normal");
+			await loadThreadSnapshot(threadId);
+			pushToast("会话已从归档还原", "ok");
+		} catch (err) {
+			setBannerError(err instanceof Error ? err.message : String(err));
+		}
+	};
+
+	const handleRestoreTrashThread = async (threadId: string) => {
+		try {
+			await desktopApi.restoreThreadFromTrash(threadId);
+			const res = await desktopApi.listThreads();
+			setThreads(res.threads);
+			setAppMode("normal");
+			await loadThreadSnapshot(threadId);
+			pushToast("会话已从回收站恢复", "ok");
 		} catch (err) {
 			setBannerError(err instanceof Error ? err.message : String(err));
 		}
@@ -3068,6 +3116,9 @@ export function App() {
 								void handleCreateThread(wsId);
 							}}
 							onDeleteThread={(id) => void handleDeleteThread(id)}
+							onArchiveThread={(id) => void handleArchiveThread(id)}
+							onUnarchiveThread={handleUnarchiveThread}
+							onRestoreTrashThread={handleRestoreTrashThread}
 							onRenameThread={handleRenameThread}
 							onSelectCampaign={(id) => {
 								setAppMode("rts");

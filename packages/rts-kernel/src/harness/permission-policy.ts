@@ -1,7 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import type { ApprovalShellKind, PermissionLevel } from "../contracts/types.ts";
+import type { ApprovalShellKind, PermissionLevel, UsageBucket } from "../contracts/types.ts";
 import {
 	checkCommandBoundary,
 	classifyShellCommand,
@@ -22,7 +22,17 @@ const DIAGNOSTIC_LINE_PATTERN =
 
 const SHELL_TOOL = process.platform === "win32" ? "powershell" : "bash";
 
-const managementTools = ["list_threads", "rename_thread", "delete_thread"];
+const managementTools = [
+	"list_threads",
+	"rename_thread",
+	"delete_thread",
+	"archive_thread",
+	"unarchive_thread",
+	"delete_threads",
+	"list_deleted_threads",
+	"restore_thread",
+	"list_thread_audit",
+];
 export const unboundTools = [...managementTools, "web_search", "web_fetch", "ask_user", "update_plan"].sort();
 
 export function getPermissionTools(level: PermissionLevel, includeSubagentTool?: boolean): string[] {
@@ -37,6 +47,7 @@ export function getPermissionTools(level: PermissionLevel, includeSubagentTool?:
 			if (includeSubagentTool)
 				base.push(
 					...managementTools,
+					"list_temp_artifacts",
 					"web_search",
 					"web_fetch",
 					"code_outline",
@@ -65,6 +76,8 @@ export function getPermissionTools(level: PermissionLevel, includeSubagentTool?:
 			if (includeSubagentTool) {
 				base.push(
 					...managementTools,
+					"list_temp_artifacts",
+					"clean_temp_artifacts",
 					"delete_file",
 					"move_file",
 					"web_search",
@@ -156,10 +169,22 @@ function renderLineRanges(rawLines: readonly string[], ranges: Array<[number, nu
 	return out.join("\n");
 }
 
+export interface ToolOutputWindow {
+	originalBytes: number;
+	originalChars: number | null;
+	sdkTruncated?: boolean;
+	originalLines: number;
+	keptRanges: Array<[number, number]>;
+	omittedRanges: Array<[number, number]>;
+	nextOffset: number;
+	limit: number;
+	clippedLineCount: number;
+}
 export function truncateToolOutputText(
 	text: string,
 	maxChars = MAX_TOOL_RESULT_CHARS,
 	maxLines = MAX_TOOL_RESULT_LINES,
+	onCut?: (info: ToolOutputWindow) => void,
 ): string {
 	const rawLines = text.split(/\r?\n/);
 	if (rawLines.length <= maxLines && text.length <= maxChars) {
@@ -267,6 +292,34 @@ export function truncateToolOutputText(
 		}
 	}
 
+	if (onCut) {
+		const ranges = mergeLineRanges(buildRanges(headEnd, tailStart));
+		const omitted: Array<[number, number]> = [];
+		let cursor = 0;
+		let firstClip = -1,
+			clippedLineCount = 0;
+		for (const [a, b] of ranges) {
+			if (a > cursor) omitted.push([cursor + 1, a]);
+			cursor = b + 1;
+			for (let i = a; i <= b; i++)
+				if (clippedLines[i] !== rawLines[i]) {
+					if (firstClip < 0) firstClip = i;
+					clippedLineCount++;
+				}
+		}
+		if (cursor < n) omitted.push([cursor + 1, n]);
+		const nextOffset = Math.min(omitted[0]?.[0] ?? n, firstClip < 0 ? n : firstClip + 1);
+		onCut({
+			originalBytes: Buffer.byteLength(text),
+			originalChars: text.length,
+			originalLines: n,
+			keptRanges: ranges.map(([a, b]) => [a + 1, b + 1]),
+			omittedRanges: omitted,
+			nextOffset,
+			limit: Math.min(100, n - nextOffset + 1),
+			clippedLineCount,
+		});
+	}
 	// Final invariant guard for lines <= maxLines.
 	const finalLines = rendered.split(/\r?\n/);
 	if (finalLines.length > maxLines) {
@@ -276,6 +329,9 @@ export function truncateToolOutputText(
 }
 
 export interface HarnessExtensionOptions {
+	firstRequest?: () => string | undefined;
+	onCompactionUsage?: (usage: UsageBucket) => void;
+	onCompactionCut?: (cutPoint: string, tokensBefore: number) => void;
 	unbound?: boolean;
 	workingDir: string;
 	mountRootPath?: string;
@@ -289,7 +345,9 @@ export interface HarnessExtensionOptions {
 		reason: string,
 		shellKind: ApprovalShellKind,
 		cwd?: string,
+		toolCallId?: string,
 	) => Promise<boolean>;
+	shellDecision?: (id: string) => Record<string, unknown>;
 	onPatchDeleteApprovalRequired?: (paths: string[], operationsSummary: string, toolCallId: string) => Promise<boolean>;
 	onBeforeMediatedFileWrite?: (info: {
 		toolName: "write" | "edit";
@@ -389,8 +447,97 @@ export function isStrictReadOnlyShellCommand(cmd: string): boolean {
 	);
 }
 
+interface SdkOutputWindow {
+	content: string;
+	truncated: boolean;
+	totalLines: number;
+	totalBytes: number;
+	outputLines: number;
+	lastLinePartial?: boolean;
+}
+export function modelOutputWindow(text: string, offset = 1, sdk?: SdkOutputWindow, tail = false) {
+	const upstream = sdk?.truncated ? sdk : undefined;
+	if (!upstream && text.length <= MAX_TOOL_RESULT_CHARS && text.split("\n").length <= MAX_TOOL_RESULT_LINES)
+		return { text };
+	const input = upstream?.content ?? text;
+	const lineBase = offset - 1 + (upstream && tail ? Math.max(0, upstream.totalLines - input.split("\n").length) : 0);
+	let local: ToolOutputWindow | undefined;
+	const body = truncateToolOutputText(input, MAX_TOOL_RESULT_CHARS - 850, MAX_TOOL_RESULT_LINES - 3, (info) => {
+		local = info;
+	});
+	const kept = (local?.keptRanges ?? (input ? [[1, input.split("\n").length]] : [])).map(
+		([a, b]): [number, number] => [a + lineBase, b + lineBase],
+	);
+	const count = upstream?.totalLines ?? local?.originalLines ?? 0,
+		last = offset + count - 1;
+	const omitted: Array<[number, number]> = [];
+	let cursor = offset;
+	for (const [a, b] of kept) {
+		if (a > cursor) omitted.push([cursor, a - 1]);
+		cursor = b + 1;
+	}
+	if (cursor <= last) omitted.push([cursor, last]);
+	const nextOffset = Math.min(omitted[0]?.[0] ?? last, local?.clippedLineCount ? lineBase + local.nextOffset : last);
+	const truncation: ToolOutputWindow = {
+		originalBytes: upstream?.totalBytes ?? Buffer.byteLength(text),
+		originalChars: upstream ? null : text.length,
+		originalLines: count,
+		keptRanges: kept,
+		omittedRanges: omitted,
+		nextOffset,
+		limit: Math.max(
+			1,
+			Math.min(100, (omitted.find(([a, b]) => a <= nextOffset && b >= nextOffset)?.[1] ?? last) - nextOffset + 1),
+		),
+		clippedLineCount: (local?.clippedLineCount ?? 0) + Number(!!upstream?.lastLinePartial),
+		sdkTruncated: !!upstream,
+	};
+	return {
+		text:
+			body +
+			"\n[model output window] " +
+			JSON.stringify(truncation) +
+			"\nContinue read at nextOffset with limit. For read-only shell queries select omitted lines or slice an oversized line by character; never repeat a mutating command.",
+		truncation,
+	};
+}
+export function prepareThreadSummary(
+	prep: { previousSummary?: string; fileOps: { read: Set<string> } },
+	root: string,
+	first?: string,
+) {
+	const present = (file: string) => existsSync(resolve(root, file));
+	for (const file of prep.fileOps.read) if (!present(file)) prep.fileOps.read.delete(file);
+	const previous = prep.previousSummary?.replace(
+		/<read-files>\r?\n([\s\S]*?)\r?\n<\/read-files>/g,
+		(_tag, body: string) => {
+			const files = body.split(/\r?\n/).filter(present);
+			return files.length ? "<read-files>\n" + files.join("\n") + "\n</read-files>" : "";
+		},
+	);
+	prep.previousSummary = previous;
+	return first ? "Keep the first user's locked constraints and exact labels in your summary:\n" + first : undefined;
+}
 export function createHarnessExtensionFactory(options: HarnessExtensionOptions): ExtensionFactory {
 	return (pi) => {
+		pi.on("session_compact", (event) => {
+			options.onCompactionCut?.(event.compactionEntry.firstKeptEntryId, event.compactionEntry.tokensBefore);
+			const u = event.compactionEntry.usage;
+			if (u)
+				options.onCompactionUsage?.({
+					inputTokens: u.input,
+					outputTokens: u.output,
+					cacheReadTokens: u.cacheRead,
+					cacheWriteTokens: u.cacheWrite,
+					totalTokens: u.totalTokens,
+					costUsd: u.cost.total,
+				});
+		});
+		pi.on("session_before_compact", (event) => {
+			const constraint = prepareThreadSummary(event.preparation, options.workingDir, options.firstRequest?.());
+			if (constraint)
+				event.preparation.messagesToSummarize.push({ role: "user", content: constraint, timestamp: 0 });
+		});
 		// Always return the 100% static systemPrompt so provider KV prefix caches hit cleanly.
 		pi.on("before_agent_start", async () => {
 			return { systemPrompt: options.systemPrompt };
@@ -410,6 +557,18 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 				return { block: true, reason: `Permission level "none" blocks all tools (${event.toolName}).` };
 			}
 
+			if (event.toolName === "list_temp_artifacts") return undefined;
+			if (event.toolName === "clean_temp_artifacts")
+				return perm === "read-write" || perm === "full-access"
+					? undefined
+					: { block: true, reason: "Write permission required" };
+			if (
+				event.toolName === "analyze_image" &&
+				(event.input as { evidenceId?: string; path?: string }).evidenceId &&
+				!(event.input as { path?: string }).path &&
+				perm !== "write-only"
+			)
+				return undefined;
 			if (managementTools.includes(event.toolName))
 				return perm === "write-only" ? { block: true, reason: "Session tools unavailable" } : undefined;
 			if (event.toolName === "delete_file" || event.toolName === "move_file") {
@@ -520,8 +679,21 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 			}
 
 			if (SHELL_TOOLS.has(event.toolName) || event.toolName === "bg_start") {
+				const shellBlocked = (id: string, reason: string, user = true) =>
+					JSON.stringify({
+						decisionId: null,
+						chosenOptionId: null,
+						confirmedByUser: false,
+						executed: false,
+						cancelledBy: "policy",
+						...options.shellDecision?.(id),
+						message: user ? "User denied shell command (" + reason + ")." : reason,
+					});
 				if (perm === "read-only" || perm === "write-only") {
-					return { block: true, reason: `Permission level "${perm}" forbids shell execution.` };
+					return {
+						block: true,
+						reason: shellBlocked(toolCallId, `Permission level "${perm}" forbids shell execution.`, false),
+					};
 				}
 				const cmd = String((event.input as { command?: string }).command ?? "");
 				let cwd: string;
@@ -531,10 +703,11 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 							event.toolName === "bg_start" ? (event.input as { cwd?: string }).cwd : undefined,
 						) ?? options.workingDir;
 				} catch (err) {
-					return { block: true, reason: String(err) };
+					return { block: true, reason: shellBlocked(toolCallId, String(err), false) };
 				}
 				const shellKind: ApprovalShellKind =
 					(event.toolName === "bg_start" ? SHELL_TOOL : event.toolName) === "powershell" ? "powershell" : "bash";
+
 				const markShellOpaqueIfNeeded = async (): Promise<void> => {
 					if (!isStrictReadOnlyShellCommand(cmd)) {
 						await options.onBeforeOpaqueTool?.({
@@ -558,21 +731,25 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 							}
 							const reason = `external data path access (${externalRefs[0] ?? classification.reason})`;
 							if (options.onShellApprovalRequired) {
-								const approved = await options.onShellApprovalRequired(cmd, reason, shellKind, cwd);
+								const approved = await options.onShellApprovalRequired(cmd, reason, shellKind, cwd, toolCallId);
 								if (!approved) {
-									return { block: true, reason: `User denied shell command (${reason}).` };
+									return { block: true, reason: shellBlocked(toolCallId, reason) };
 								}
 								await markShellOpaqueIfNeeded();
 								return undefined;
 							}
 							return {
 								block: true,
-								reason: checkCommandBoundary(cmd, cwd) ?? classification.reason,
+								reason: shellBlocked(
+									toolCallId,
+									checkCommandBoundary(cmd, cwd) ?? classification.reason,
+									false,
+								),
 							};
 						}
 						return {
 							block: true,
-							reason: checkCommandBoundary(cmd, cwd) ?? classification.reason,
+							reason: shellBlocked(toolCallId, checkCommandBoundary(cmd, cwd) ?? classification.reason, false),
 						};
 					}
 					await markShellOpaqueIfNeeded();
@@ -581,19 +758,29 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 
 				const policy = evaluateReadWriteShellPolicy(cmd, cwd);
 				if (policy.decision === "hard_block") {
-					return { block: true, reason: policy.reason ?? "Blocked shell command" };
+					return {
+						block: true,
+						reason: shellBlocked(toolCallId, policy.reason ?? "Blocked shell command", false),
+					};
 				}
 				if (policy.decision === "require_approval") {
 					if (options.onShellApprovalRequired) {
 						const reason = policy.reason ?? "requires user approval";
-						const approved = await options.onShellApprovalRequired(cmd, reason, shellKind, cwd);
+						const approved = await options.onShellApprovalRequired(cmd, reason, shellKind, cwd, toolCallId);
 						if (!approved) {
-							return { block: true, reason: `User denied shell command (${reason}).` };
+							return { block: true, reason: shellBlocked(toolCallId, reason) };
 						}
 						await markShellOpaqueIfNeeded();
 						return undefined;
 					}
-					return { block: true, reason: `Shell command requires approval (${policy.reason ?? "policy"}).` };
+					return {
+						block: true,
+						reason: shellBlocked(
+							toolCallId,
+							`Shell command requires approval (${policy.reason ?? "policy"}).`,
+							false,
+						),
+					};
 				}
 				await markShellOpaqueIfNeeded();
 				return undefined;
@@ -680,17 +867,34 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 			if (event.toolName === "read_batch" || event.toolName === "browser_verify") return undefined; // Each numbered slice shares one byte budget.
 			if (!Array.isArray(event.content) || event.content.length === 0) return undefined;
 			let changed = false;
+			let outputWindow: ToolOutputWindow | undefined;
 			const nextContent = event.content.map((part) => {
 				if (part.type === "text" && typeof part.text === "string") {
-					const truncated = truncateToolOutputText(part.text);
+					const { text: truncated, truncation } = modelOutputWindow(
+						part.text,
+						event.toolName === "read" ? Number(event.input.offset ?? 1) : 1,
+						event.toolName === "read" || SHELL_TOOLS.has(event.toolName)
+							? (event.details as { truncation?: SdkOutputWindow } | undefined)?.truncation
+							: undefined,
+						SHELL_TOOLS.has(event.toolName),
+					);
 					if (truncated !== part.text) {
+						outputWindow = truncation;
 						changed = true;
 						return { ...part, text: truncated };
 					}
 				}
 				return part;
 			});
-			return changed ? { content: nextContent } : undefined;
+			return changed
+				? {
+						content: nextContent,
+						details: {
+							...(event.details && typeof event.details === "object" ? event.details : {}),
+							outputWindow,
+						},
+					}
+				: undefined;
 		});
 	};
 }

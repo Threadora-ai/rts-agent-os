@@ -45,6 +45,8 @@ import type {
 	ThreadSnapshot,
 	ThreadStreamFrame,
 	ThreadStreamStatus,
+	ThreadTrashRecord,
+	ThreadAuditEntry,
 	TurnCheckpoint,
 	TurnDeliveryFileRecord,
 	TurnRewindPreview,
@@ -52,6 +54,8 @@ import type {
 	VaultProviderSummary,
 	WorkspaceMountRecord,
 	WorkspaceSandboxMode,
+	WorkspaceTempArtifactsCleanResult,
+	WorkspaceTempArtifactsResult,
 } from "./types.ts";
 
 export class KernelApiError extends Error {
@@ -203,6 +207,15 @@ export const desktopApi = {
 	deleteWorkspace(workspaceId: string): Promise<{ deleted: boolean }> {
 		return callKernel("DELETE", `/v1/workspaces/${encodeURIComponent(workspaceId)}`);
 	},
+	listWorkspaceTempArtifacts(workspaceId: string): Promise<WorkspaceTempArtifactsResult> {
+		return callKernel("GET", `/v1/workspaces/${encodeURIComponent(workspaceId)}/temp-artifacts`);
+	},
+	cleanWorkspaceTempArtifacts(
+		workspaceId: string,
+		payload: { paths?: string[]; dryRun?: boolean } = {},
+	): Promise<WorkspaceTempArtifactsCleanResult> {
+		return callKernel("POST", `/v1/workspaces/${encodeURIComponent(workspaceId)}/temp-artifacts/clean`, payload);
+	},
 	getWorkspaceEcosystem(
 		workspaceId: string,
 	): Promise<{ workspaceId: string; manifest: EcosystemManifest; trustGrants: EcosystemTrustGrantRecord[] }> {
@@ -265,9 +278,44 @@ export const desktopApi = {
 	}> {
 		return callKernel("POST", `/v1/workspaces/${encodeURIComponent(workspaceId)}/ecosystem/override`, payload);
 	},
-	listThreads(workspaceId?: string): Promise<{ threads: ThreadRecord[] }> {
+	listThreads(workspaceId?: string, options?: { includeArchived?: boolean }): Promise<{ threads: ThreadRecord[] }> {
+		const params = new URLSearchParams();
+		if (workspaceId) params.set("workspaceId", workspaceId);
+		if (options?.includeArchived) params.set("includeArchived", "1");
+		const qs = params.toString();
+		return callKernel("GET", `/v1/threads${qs ? `?${qs}` : ""}`);
+	},
+	archiveThread(threadId: string, reason?: string): Promise<{ thread: ThreadRecord }> {
+		return callKernel("POST", `/v1/threads/${encodeURIComponent(threadId)}/archive`, reason ? { reason } : {});
+	},
+	unarchiveThread(threadId: string, reason?: string): Promise<{ thread: ThreadRecord }> {
+		return callKernel("POST", `/v1/threads/${encodeURIComponent(threadId)}/unarchive`, reason ? { reason } : {});
+	},
+	listThreadTrash(workspaceId?: string): Promise<{ threads: ThreadTrashRecord[] }> {
 		const qs = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
-		return callKernel("GET", `/v1/threads${qs}`);
+		return callKernel("GET", `/v1/threads/trash${qs}`);
+	},
+	restoreThreadFromTrash(threadId: string, reason?: string): Promise<{ thread: ThreadRecord; restored: boolean }> {
+		return callKernel("POST", `/v1/threads/trash/${encodeURIComponent(threadId)}/restore`, reason ? { reason } : {});
+	},
+	batchDeleteThreads(payload: {
+		threadIds: string[];
+		dryRun?: boolean;
+		reason?: string;
+	}): Promise<{
+		dryRun?: boolean;
+		threads?: Array<{ threadId: string; title: string; updatedAt: string; messageCount: number }>;
+		deletedThreadIds?: string[];
+		recoverableUntil?: string;
+	}> {
+		return callKernel("POST", "/v1/threads/batch-delete", payload);
+	},
+	listThreadAudit(options?: { workspaceId?: string; limit?: number }): Promise<{ entries: ThreadAuditEntry[] }> {
+		const params = new URLSearchParams();
+		if (options?.workspaceId) params.set("workspaceId", options.workspaceId);
+		if (options?.limit !== undefined) params.set("limit", String(options.limit));
+		const qs = params.toString();
+		return callKernel("GET", `/v1/threads/audit${qs ? `?${qs}` : ""}`);
 	},
 	createThread(input: {
 		workspaceId?: string;

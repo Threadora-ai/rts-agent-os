@@ -23,9 +23,9 @@ license: MIT
 1. read_batch 同时读入口、参数转换、故障行及相邻测试，列出输入在哪里首次变化。
 2. 先用 run_diagnostics 跑最小失败目标，保留第一条诊断。
 3. 只在证据定位的分支用 edit 修复；接口与调用方必须同步时用 patch_files。
-4. 用相同输入复检。界面行为读 wave1:runtime-browser，像素疑点才交给 analyze_image。
+4. 用相同输入复检。界面行为读 browser_verify，像素疑点才交给 analyze_image。
 
-## 国产模型高发反模式清单
+## 回答边界与常见误区
 
 执行前逐项对照当前证据。
 
@@ -33,6 +33,9 @@ license: MIT
 - 只修改断言来抹平失败，或捕获异常后返回成功。
 - 拿后续级联异常当成首个错误，重复修复无关模块。
 - 把按钮已经绑定等同于点击有响应。保留可观测的结果。
+
+只用 read 读取登记的 SKILL.md，不对技能目录运行 ls。
+视觉复核把 browser_verify 的 evidenceId 传给 analyze_image({ evidenceId, question })。
 
 ## 可执行检查
 
@@ -49,6 +52,6 @@ run_diagnostics({kind:"test",targetPaths:["parser.test.js"]})
 ## 交付收据模板
 
 - 结果：最早出错的位置及修复原因。
-- 文件：[相对路径](相对路径)，说明入口与本轮改动。
+- 文件：按 file_link_base 生成的文件链接（file:///...），说明入口与本轮改动。
 - 实测：复现输入、失败行和复检退出码。
 - 未覆盖：具体条件与缺少的证据。

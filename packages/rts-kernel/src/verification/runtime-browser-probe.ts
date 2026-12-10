@@ -22,8 +22,45 @@ const metrics = Type.Object({
 		Type.Object({ x: Type.Number(), y: Type.Number(), width: Type.Number(), height: Type.Number() }),
 	),
 });
+const phase = Type.Union([
+	Type.Literal("navigate"),
+	Type.Literal("viewports"),
+	Type.Literal("motion"),
+	Type.Literal("interactions"),
+]);
+const stageStatus = Type.Union([
+	Type.Literal("ok"),
+	Type.Literal("timed_out"),
+	Type.Literal("skipped"),
+	Type.Literal("failed"),
+]);
+const stageMetric = Type.Object({
+	status: stageStatus,
+	durationMs: Type.Number(),
+	deadlineRemainingMs: Type.Optional(Type.Number()),
+	error: Type.Optional(Type.String()),
+});
+const coverage = Type.Object({
+	candidateCount: Type.Number(),
+	clickedCount: Type.Number(),
+	skipped: Type.Array(Type.Object({ selector: Type.String(), label: Type.String(), reason: Type.String() })),
+});
+export type ProbeStageStatus = Static<typeof stageStatus>;
+export type ProbeStageMetric = Static<typeof stageMetric>;
+export type ProbeInteractionCoverage = Static<typeof coverage>;
 const resultSchema = Type.Object({
+	stages: Type.Optional(
+		Type.Object({
+			navigate: Type.Optional(stageMetric),
+			viewports: Type.Optional(stageMetric),
+			motion: Type.Optional(stageMetric),
+			interactions: Type.Optional(stageMetric),
+		}),
+	),
+	timeoutPhase: Type.Optional(phase),
+	interactionCoverage: Type.Optional(coverage),
 	ok: Type.Boolean(),
+	probeRunId: Type.Optional(Type.String()),
 	url: Type.String(),
 	probeVersion: Type.String(),
 	loadStatus: Type.Union([
@@ -130,13 +167,22 @@ export function runtimeIssues(result: RuntimeBrowserProbeResult, goal: string): 
 		issues.push({ ruleId: "runtime-" + ruleId, severity, summary, evidence });
 	}
 	if (result.loadStatus === "not_run") return issues;
-	if (result.loadStatus !== "loaded" || result.failedLocalRequests.length)
+	if (
+		result.loadStatus !== "loaded" &&
+		(result.timeoutPhase === "navigate" || (!result.stages && !result.viewports.length))
+	)
 		add(
 			"load-failed",
 			"P0",
 			"页面或本地资源加载失败",
 			[result.loadStatus, result.loadError, ...result.failedLocalRequests].filter(Boolean).join(" "),
 		);
+	if (result.failedLocalRequests.length)
+		add("resource-failed", "P0", "本地资源加载失败", result.failedLocalRequests.join(" "));
+	if (result.timeoutPhase === "interactions" || result.stages?.interactions?.status === "timed_out")
+		add("interactions-incomplete", "P1", "页面的点击检查未完成", result.loadError ?? "interactions timed out");
+	else if (result.loadStatus !== "loaded" && !issues.length)
+		add("probe-incomplete", "P1", "部分运行时检查未完成", result.loadError ?? result.loadStatus);
 	for (const vp of result.viewports) {
 		if (vp.rootHidden || vp.visibleElementCount === 0 || vp.blankFrame)
 			add("blank-page", "P0", vp.name + " 视口没有可见交付内容", JSON.stringify(vp));

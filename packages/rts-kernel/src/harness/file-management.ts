@@ -8,6 +8,7 @@ import { acquireWorkspaceWriterLockAsync } from "./patch-transaction.ts";
 import { inspectionPath } from "./workspace-inspection.ts";
 
 interface Options {
+	decision: (id: string, executed: boolean) => object;
 	root: string;
 	locksDir: string;
 	protectedKeys: readonly string[];
@@ -41,7 +42,7 @@ export function createFileManagementTools(opts: Options): ToolDefinition[] {
 			let approved = false;
 			if (opts.permission() === "read-write") {
 				approved = await opts.confirm([path], "删除工作区文件 " + path, id);
-				if (!approved) return result({ cancelled: true, path });
+				if (!approved) return result({ cancelled: true, path, ...opts.decision(id, false) });
 			}
 			const unlock = await acquireWorkspaceWriterLockAsync(opts.locksDir, signal);
 			try {
@@ -56,7 +57,7 @@ export function createFileManagementTools(opts: Options): ToolDefinition[] {
 				opts.before(path);
 				unlinkSync(full);
 				opts.after(path, "delete_file");
-				return result({ deleted: true, path });
+				return result({ deleted: true, path, ...opts.decision(id, true) });
 			} finally {
 				unlock();
 			}
@@ -76,7 +77,7 @@ export function createFileManagementTools(opts: Options): ToolDefinition[] {
 			let approved = false;
 			if (input.overwrite && existsSync(dst.full) && opts.permission() === "read-write") {
 				approved = await opts.confirm([dst.relative], "移动 " + src.relative + " 并覆盖 " + dst.relative, id);
-				if (!approved) return result({ cancelled: true, path: dst.relative });
+				if (!approved) return result({ cancelled: true, path: dst.relative, ...opts.decision(id, false) });
 			}
 			const unlock = await acquireWorkspaceWriterLockAsync(opts.locksDir, signal);
 			try {
@@ -93,11 +94,30 @@ export function createFileManagementTools(opts: Options): ToolDefinition[] {
 				renameSync(src.full, dst.full);
 				opts.after(src.relative, "move_file");
 				opts.after(dst.relative, "move_file");
-				return result({ moved: true, fromPath: src.relative, toPath: dst.relative });
+				return result({ ...opts.decision(id, true), moved: true, fromPath: src.relative, toPath: dst.relative });
 			} finally {
 				unlock();
 			}
 		},
 	};
-	return [remove as ToolDefinition, relocate as ToolDefinition];
+	return [remove as ToolDefinition, relocate as ToolDefinition].map((tool) => ({
+		...tool,
+		async execute(...args: Parameters<typeof tool.execute>) {
+			try {
+				return await tool.execute(...args);
+			} catch (err) {
+				const message = err instanceof Error ? err.message : String(err);
+				const policy = /protect|permission|scope|approved|approval|boundary|traversal|escape/i.test(message);
+				return {
+					...result({
+						...opts.decision(args[0], false),
+						cancelledBy: policy ? "policy" : null,
+						errorCode: policy ? "policy_blocked" : "execution_error",
+						message,
+					}),
+					isError: true,
+				};
+			}
+		},
+	}));
 }

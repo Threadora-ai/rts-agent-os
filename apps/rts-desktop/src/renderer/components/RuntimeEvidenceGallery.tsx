@@ -114,7 +114,12 @@ export function RuntimeEvidenceGallery({
 	if (tiles.length === 0) return null;
 
 	const isPassed = evidence.status === "passed";
+	const dotToneClass = isPassed ? "is-ok" : evidence.status === "partial" ? "is-partial" : "is-warn";
 	const totalErrors = evidence.pageErrorCount + evidence.consoleErrorCount + evidence.failedRequestCount;
+	const skippedControls = evidence.interactionCoverage?.skipped ?? [];
+	const skippedSummaryTitle = skippedControls
+		.map((s) => `${s.label || s.selector}: ${s.reason}`)
+		.join("；");
 
 	return (
 		<div
@@ -123,16 +128,27 @@ export function RuntimeEvidenceGallery({
 		>
 			<div className="um-evidence-head">
 				<div className="um-evidence-title-wrap">
-					<span className={`um-evidence-dot ${isPassed ? "is-ok" : "is-warn"}`} aria-hidden="true" />
+					<span className={`um-evidence-dot ${dotToneClass}`} aria-hidden="true" />
 					<strong className="um-evidence-title">
 						{evidence.sourceKind === "browser_verify" ? "首交自检真机截图" : "Chromium 真机实测证据"}
 					</strong>
 					<span className="um-evidence-entry">{evidence.entryPath}</span>
 				</div>
 				<div className="um-evidence-metrics">
+					{evidence.verificationStatus === "partial" && (
+						<span className="um-ev-chip is-warn">部分验证完成</span>
+					)}
+					{evidence.timeoutPhase && (
+						<span className="um-ev-chip is-warn">阶段超时: {evidence.timeoutPhase}</span>
+					)}
 					{evidence.interactionTotal > 0 && (
 						<span className={`um-ev-chip ${evidence.interactionNoOp > 0 ? "is-warn" : "is-ok"}`}>
 							交互点击 {evidence.interactionTotal - evidence.interactionNoOp}/{evidence.interactionTotal} 生效
+						</span>
+					)}
+					{skippedControls.length > 0 && (
+						<span className="um-ev-chip is-warn" title={skippedSummaryTitle}>
+							跳过 {skippedControls.length} 项高风险控件
 						</span>
 					)}
 					<span className={`um-ev-chip ${totalErrors > 0 ? "is-danger" : "is-ok"}`}>

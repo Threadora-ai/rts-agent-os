@@ -572,9 +572,17 @@ function TurnDeliveryCard({
 
 	const checks = delivery?.checks ?? [];
 	const outcome = delivery?.outcome ?? "completed";
+	const executionStatus =
+		delivery?.executionStatus ??
+		(outcome === "completed" ? "completed" : outcome === "cancelled" || outcome === "interrupted" ? "interrupted" : "failed");
+	const verificationStatus = delivery?.verificationStatus ?? "not_run";
+	const blockingIssues = delivery?.blockingIssues ?? [];
+
 	const isPureQuietQa =
 		delivery &&
 		outcome === "completed" &&
+		verificationStatus === "not_run" &&
+		blockingIssues.length === 0 &&
 		filesList.length === 0 &&
 		checks.length === 0 &&
 		!visualEvidence &&
@@ -600,12 +608,31 @@ function TurnDeliveryCard({
 			: [];
 	const activeRedStatus = isLastTurn && redBlueEnabled && redBlueState?.hasReviewableChanges ? redBlueState.status : null;
 
+	const hasP0Blocking = blockingIssues.some((b) => b.severity === "P0");
 	let outcomeLabel =
-		outcome === "completed" ? "本轮已完成" : outcome === "cancelled" || outcome === "interrupted" ? "已为你停下" : "遇到一点小状况";
+		executionStatus === "completed"
+			? verificationStatus === "failed" || hasP0Blocking
+				? "改动已保存 · 实测发现阻塞问题"
+				: verificationStatus === "partial"
+					? "改动已保存 · 校验部分完成"
+					: verificationStatus === "passed"
+						? "本轮已完成 · 实测通过"
+						: "本轮已完成"
+			: outcome === "cancelled" || outcome === "interrupted"
+				? "已为你停下"
+				: "遇到一点小状况";
 	let outcomeClass =
-		outcome === "completed" ? "is-ok" : outcome === "cancelled" || outcome === "interrupted" ? "is-warn" : "is-err";
+		executionStatus === "completed"
+			? verificationStatus === "failed" || hasP0Blocking
+				? "is-err"
+				: verificationStatus === "partial"
+					? "is-warn"
+					: "is-ok"
+			: outcome === "cancelled" || outcome === "interrupted"
+				? "is-warn"
+				: "is-err";
 
-	if (outcome === "completed" && activeRedStatus) {
+	if (executionStatus === "completed" && activeRedStatus) {
 		if (activeRedStatus === "running") {
 			outcomeLabel = "初版已落盘 · 红方审查中…";
 			outcomeClass = "is-warn";
@@ -621,9 +648,9 @@ function TurnDeliveryCard({
 	type StageState = "done" | "active" | "warn" | "idle";
 	const planStage: StageState = hasThinkingOrPlan ? "done" : "idle";
 	const implStage: StageState =
-		outcome === "failed"
+		executionStatus === "failed"
 			? "warn"
-			: filesList.length > 0 || outcome === "completed"
+			: filesList.length > 0 || executionStatus === "completed"
 				? "done"
 				: "idle";
 	const redChecksList = redBlueState?.checkRuns ?? [];
@@ -634,9 +661,13 @@ function TurnDeliveryCard({
 	const redChecksFailed =
 		hasAnyRedChecks && latestRoundChecks.some((c) => c.status === "failed" || c.status === "error");
 	const verifyStage: StageState =
-		checks.some((c) => c.status === "failed") || redChecksFailed
+		checks.some((c) => c.status === "failed") ||
+		redChecksFailed ||
+		verificationStatus === "failed" ||
+		verificationStatus === "partial" ||
+		blockingIssues.length > 0
 			? "warn"
-			: checks.length > 0
+			: verificationStatus === "passed" || checks.length > 0
 				? "done"
 				: activeRedStatus === "running"
 					? "active"
@@ -788,6 +819,20 @@ function TurnDeliveryCard({
 					{qualitySummary}
 				</div>
 			</div>
+
+			{blockingIssues.length > 0 && (
+				<div className="delivery-blocking-issues" data-testid="delivery-blocking-issues">
+					{blockingIssues.slice(0, 4).map((issue, idx) => (
+						<div key={`${issue.ruleId}-${idx}`} className="delivery-blocking-item">
+							<span className={`delivery-sev-tag sev-${issue.severity.toLowerCase()}`}>{issue.severity}</span>
+							<span className="delivery-blocking-text">{issue.summary}</span>
+						</div>
+					))}
+					{blockingIssues.length > 4 && (
+						<div className="delivery-blocking-more">还有 {blockingIssues.length - 4} 项提醒，可在工具回执中查看</div>
+					)}
+				</div>
+			)}
 
 			{visualEvidence && (
 				<RuntimeEvidenceGallery

@@ -23,9 +23,9 @@ license: MIT
 1. read_batch 读取本轮交付入口、调用处与测试，和变更收据核对。
 2. 发现问题用 edit 或 patch_files 局部修复，再从用户正常入口复测。
 3. 用 run_diagnostics 执行对应检查并读取 passed、exitCode 和错误行。
-4. 网页看 wave1:runtime-browser 结果；视觉评判需要实际截图时才用 analyze_image。
+4. 网页看 browser_verify 结果；视觉评判需要实际截图时才用 analyze_image。
 
-## 国产模型高发反模式清单
+## 回答边界与常见误区
 
 执行前逐项对照当前证据。
 
@@ -33,6 +33,9 @@ license: MIT
 - 路径在临时工作区却声称已写回原项目。
 - 收到源码语法通过就宣称页面可点击或不溢出。
 - 缓存收据对应旧内容，修完后沿用旧截图。
+
+只用 read 读取登记的 SKILL.md，不对技能目录运行 ls。
+视觉复核把 browser_verify 的 evidenceId 传给 analyze_image({ evidenceId, question })。
 
 ## 可执行检查
 
@@ -49,6 +52,6 @@ run_diagnostics({kind:"auto",targetPaths:["app.js","index.html"]})
 ## 交付收据模板
 
 - 结果：用户打开文件后能看到的结果。
-- 文件：[相对路径](相对路径)，说明入口与本轮改动。
+- 文件：按 file_link_base 生成的文件链接（file:///...），说明入口与本轮改动。
 - 实测：命令、退出码、实际用例及未覆盖条件。
 - 未覆盖：具体条件与缺少的证据。

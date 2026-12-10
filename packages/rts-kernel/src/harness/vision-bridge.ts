@@ -146,20 +146,27 @@ export function createAnalyzeImageTool(
 	keys: RuntimeKeyStore,
 	target: () => ModelTarget | undefined,
 	onUsage?: (usage: UsageBucket) => void,
+	readEvidence?: (id: string) => Buffer,
 ): ToolDefinition {
-	const parameters = Type.Object({ path: Type.String(), question: Type.Optional(Type.String()) });
+	const parameters = Type.Object({
+		evidenceId: Type.Optional(Type.String()),
+		path: Type.Optional(Type.String()),
+		question: Type.Optional(Type.String()),
+	});
 	return {
 		name: "analyze_image",
 		label: "Inspect image",
 		description: "Inspect a workspace-relative PNG, JPEG, WebP or GIF and report what is visible.",
 		parameters,
 		execute: async (_id, args: Static<typeof parameters>, signal) => {
-			const path = assertNoSymlinkEscape(workingDir, args.path, { checkHardLinks: true });
+			if (Boolean(args.path) === Boolean(args.evidenceId)) throw new Error("Specify exactly one path or evidenceId");
+			const image = args.evidenceId ? readEvidence?.(args.evidenceId) : undefined;
+			if (args.evidenceId && !image) throw new Error("evidence_not_available");
+			const path = args.path ? assertNoSymlinkEscape(workingDir, args.path, { checkHardLinks: true }) : "probe.png";
 			const extension = extname(path).toLowerCase();
-			const stat = statSync(path);
+			const stat = image ? undefined : statSync(path);
 			if (
-				!stat.isFile() ||
-				stat.size > MAX_IMAGE_BYTES ||
+				(stat && (!stat.isFile() || stat.size > MAX_IMAGE_BYTES)) ||
 				![".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(extension)
 			)
 				throw new Error("Expected a workspace PNG, JPEG, WebP or GIF of at most 5 MB.");
@@ -169,12 +176,12 @@ export function createAnalyzeImageTool(
 					content: [
 						{
 							type: "text",
-							text: "Vision bridge is not configured or has no vision provider API key. Ask the user to configure Zhipu GLM-4V / Qwen-VL / Doubao / Gemini / OpenAI key in Settings -> Models -> Vision Bridge, or run @guorui99/vision-mcp.",
+							text: "visionBridgeAvailable=false. Vision bridge is not configured or has no vision provider API key. Ask the user to configure Zhipu GLM-4V / Qwen-VL / Doubao / Gemini / OpenAI key in Settings -> Models -> Vision Bridge, or run @guorui99/vision-mcp.",
 						},
 					],
-					details: undefined,
+					details: { visionBridgeAvailable: false },
 				};
-			const bytes = readFileSync(path);
+			const bytes = image ?? readFileSync(path);
 			let mimeType: string;
 			if (extension === ".gif") {
 				if (
@@ -199,7 +206,7 @@ export function createAnalyzeImageTool(
 				signal,
 				onUsage,
 			);
-			return { content: [{ type: "text", text }], details: undefined };
+			return { content: [{ type: "text", text }], details: { visionBridgeAvailable: true } };
 		},
 	};
 }

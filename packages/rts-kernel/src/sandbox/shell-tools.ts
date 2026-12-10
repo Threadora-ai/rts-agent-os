@@ -106,5 +106,8 @@ export function createSandboxedShellCustomTools(
 			}) as unknown as ToolDefinition,
 		);
 	}
+	for (const tool of customTools)
+		tool.description +=
+			" Model-visible output is limited to 24,000 characters or 400 lines. Select ranges for larger read-only queries.";
 	return customTools;
 }

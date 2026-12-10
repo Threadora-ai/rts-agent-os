@@ -20,12 +20,12 @@ license: MIT
 
 ## 最小执行步骤与工具顺序
 
-1. 用 read_batch 读页面入口及有关布局切片。核对 wave1:runtime-browser 的视口、指标和截图位置。
-2. 只将允许访问的工作区图片相对路径传给 analyze_image，并问一个具体可指认的问题。
+1. 用 read_batch 读页面入口及有关布局切片。核对 browser_verify 的视口、指标和截图位置。
+2. 将探针返回的 evidenceId 或允许访问的工作区图片相对路径传给 analyze_image，并问一个具体可指认的问题。
 3. 根据可见证据用 edit 修改局部规则，多文件联动用 patch_files。
 4. 用 run_diagnostics 检查语法，再用同一视口重新截图，核对前后变化。
 
-## 国产模型高发反模式清单
+## 回答边界与常见误区
 
 执行前逐项对照当前证据。
 
@@ -33,6 +33,9 @@ license: MIT
 - 只凭一张图推断点击、滚动或动画时间轴。
 - 混用不同尺寸、旧版本或不同交互状态截图比较。
 - 视觉桥接失败仍补写颜色、位置和清晰度。
+
+只用 read 读取登记的 SKILL.md，不对技能目录运行 ls。
+视觉复核把 browser_verify 的 evidenceId 传给 analyze_image({ evidenceId, question })。
 
 ## 可执行检查
 
@@ -49,6 +52,6 @@ run_diagnostics({kind:"web_syntax",targetPaths:["index.html"]})
 ## 交付收据模板
 
 - 结果：截图里哪一处已得到修正。
-- 文件：[相对路径](相对路径)，说明入口与本轮改动。
+- 文件：按 file_link_base 生成的文件链接（file:///...），说明入口与本轮改动。
 - 实测：截图路径、视口、复检结果与缺失证据。
 - 未覆盖：具体条件与缺少的证据。

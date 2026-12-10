@@ -993,7 +993,7 @@ export async function startControlPlaneServer(
 			const wsDeleteMatch = pathname.match(/^\/v1\/workspaces\/([^/]+)$/);
 			if (method === "DELETE" && wsDeleteMatch) {
 				const workspaceId = decodeURIComponent(wsDeleteMatch[1]);
-				const threads = deps.store.listThreads(workspaceId);
+				const threads = deps.store.listThreads(workspaceId, -1, { includeArchived: true });
 				if (deps.threadRuntime) {
 					for (const thr of threads) {
 						await deps.threadRuntime.deleteThread(thr.threadId);
@@ -1004,9 +1004,108 @@ export async function startControlPlaneServer(
 				return;
 			}
 
+			const restore = pathname.match(/^\/v1\/threads\/trash\/([^/]+)\/restore$/);
+			const archive = pathname.match(/^\/v1\/threads\/([^/]+)\/(archive|unarchive)$/);
+			const temps = pathname.match(/^\/v1\/workspaces\/([^/]+)\/temp-artifacts(\/clean)?$/);
+			if (method === "GET" && pathname === "/v1/threads/trash") {
+				sendJson(res, 200, { threads: deps.store.listTrash(url.searchParams.get("workspaceId") ?? undefined) });
+				return;
+			}
+			if (method === "GET" && pathname === "/v1/threads/audit") {
+				const limit = Number(url.searchParams.get("limit") ?? 100);
+				if (!Number.isSafeInteger(limit) || limit < 1) {
+					sendJson(res, 400, { errorCode: "invalid_limit" });
+					return;
+				}
+				sendJson(res, 200, {
+					entries: deps.store.listThreadAudit(url.searchParams.get("workspaceId") ?? undefined, limit),
+				});
+				return;
+			}
+			if (method === "POST" && (restore || archive)) {
+				const id = decodeURIComponent((restore ?? archive)![1]);
+				const body = await readJsonBody(req);
+				const reason = typeof body.reason === "string" ? body.reason : undefined;
+				const thread = restore
+					? deps.threadRuntime?.restoreConversation(id, reason)
+					: deps.threadRuntime?.archiveConversation(id, archive![2] === "archive", reason);
+				sendJson(
+					res,
+					thread ? 200 : 404,
+					thread
+						? { thread, ...(restore ? { restored: true } : {}) }
+						: { errorCode: "thread_not_found", threadId: id, suggestion: "调用 list_threads 确认现有会话 ID" },
+				);
+				return;
+			}
+			if (method === "POST" && pathname === "/v1/threads/batch-delete") {
+				const body = await readJsonBody(req);
+				if (
+					!Array.isArray(body.threadIds) ||
+					!body.threadIds.length ||
+					body.threadIds.length > 100 ||
+					!body.threadIds.every((v) => typeof v === "string") ||
+					!deps.threadRuntime
+				) {
+					sendJson(res, 400, { errorCode: "invalid_arguments" });
+					return;
+				}
+				const threads = deps.threadRuntime.previewDeletion(body.threadIds);
+				if (body.dryRun !== false) {
+					sendJson(res, 200, { dryRun: true, threads });
+					return;
+				}
+				const deletedThreadIds: string[] = [];
+				const until = new Date(Date.now() + 14 * 86400000).toISOString();
+				for (const t of threads)
+					if (
+						await deps.threadRuntime.deleteThread(t.threadId, undefined, {
+							batch: true,
+							reason: typeof body.reason === "string" ? body.reason : undefined,
+							recoverableUntil: until,
+							chosenOptionId: "allow_once",
+						})
+					)
+						deletedThreadIds.push(t.threadId);
+				sendJson(res, 200, { deletedThreadIds, recoverableUntil: until });
+				return;
+			}
+			if (temps && ((method === "GET" && !temps[2]) || (method === "POST" && temps[2])) && deps.threadRuntime) {
+				const id = decodeURIComponent(temps[1]);
+				if (!deps.store.getWorkspace(id)) {
+					sendJson(res, 404, { errorCode: "workspace_not_found" });
+					return;
+				}
+				if (method === "GET") {
+					sendJson(res, 200, deps.threadRuntime.workspaceTemps(id));
+					return;
+				}
+				const body = await readJsonBody(req);
+				if (
+					body.paths !== undefined &&
+					(!Array.isArray(body.paths) || !body.paths.every((v) => typeof v === "string"))
+				) {
+					sendJson(res, 400, { errorCode: "invalid_arguments" });
+					return;
+				}
+				sendJson(
+					res,
+					200,
+					await deps.threadRuntime.cleanWorkspaceTemps(
+						id,
+						body.paths as string[] | undefined,
+						body.dryRun !== false,
+					),
+				);
+				return;
+			}
 			if (method === "GET" && pathname === "/v1/threads") {
 				const workspaceId = url.searchParams.get("workspaceId") ?? undefined;
-				sendJson(res, 200, { threads: deps.store.listThreads(workspaceId) });
+				sendJson(res, 200, {
+					threads: deps.store.listThreads(workspaceId, -1, {
+						includeArchived: url.searchParams.get("includeArchived") === "1",
+					}),
+				});
 				return;
 			}
 
@@ -2296,7 +2395,7 @@ export async function startControlPlaneServer(
 				return;
 			}
 			if (error instanceof ThreadCompactionError) {
-				sendJson(res, 422, { error: msg, code: "compaction_failed" });
+				sendJson(res, 422, { error: msg, code: "compaction_failed", ...error.diagnostic });
 				return;
 			}
 			if (error instanceof ModelVisionUnsupportedError) {

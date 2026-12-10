@@ -22,10 +22,10 @@ license: MIT
 
 1. 用 read_batch 同时读入口 HTML、样式断点、事件绑定和动画时间轴，定位首屏主操作。
 2. 用 edit 修正一个有来源的样式或处理函数。跨文件改事件名时用 patch_files 一次更新调用双方。
-3. 用 run_diagnostics 检查改动页面及脚本，再查看 wave1:runtime-browser 的视口、交互和位移记录。
+3. 用 run_diagnostics 检查改动页面及脚本，再查看 browser_verify 的视口、交互和位移记录。
 4. 只有颜色、裁切或层次难以从指标判断时，用 analyze_image 查看实际截图。
 
-## 国产模型高发反模式清单
+## 回答边界与常见误区
 
 执行前逐项对照当前证据。
 
@@ -33,6 +33,9 @@ license: MIT
 - 按钮只有 hover 样式，点击后没有状态、文字、导航或样式变化。
 - 车轮持续旋转却没有车架位移。检查世界坐标或背景相对位移。
 - 390px 时固定宽卡片挤出视口，正文只能横向滚动。
+
+只用 read 读取登记的 SKILL.md，不对技能目录运行 ls。
+视觉复核把 browser_verify 的 evidenceId 传给 analyze_image({ evidenceId, question })。
 
 ## 可执行检查
 
@@ -49,6 +52,6 @@ run_diagnostics({kind:"web_syntax",targetPaths:["index.html","app.js"]})
 ## 交付收据模板
 
 - 结果：点击入口按钮后的实际变化。
-- 文件：[相对路径](相对路径)，说明入口与本轮改动。
+- 文件：按 file_link_base 生成的文件链接（file:///...），说明入口与本轮改动。
 - 实测：窄屏宽度、点击反馈与探针状态。
 - 未覆盖：具体条件与缺少的证据。

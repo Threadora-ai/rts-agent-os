@@ -124,7 +124,10 @@ async function settleFrame(win, delayMs = 100) {
 		await new Promise((r) => setTimeout(r, delayMs));
 	}
 	await win.webContents.executeJavaScript(
-		`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`,
+		`Promise.race([
+			new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+			new Promise((resolve) => setTimeout(resolve, 120))
+		])`,
 		true,
 	);
 }
@@ -390,16 +393,31 @@ async function probePageInteractions(win, consoleErrorsRef, maxProbes = 3) {
 		try {
 			const rawCandidates = [...document.querySelectorAll("button, [role='button'], input[type='button'], input[type='submit'], a[href^='#']")];
 			const candidates = [];
+			const skipped = [];
+			let candidateCount = 0;
+			const maxLimit = ${Math.max(1, Math.min(5, Number(maxProbes) || 3))};
 			for (let i = 0; i < rawCandidates.length; i += 1) {
 				const el = rawCandidates[i];
 				if (isInsideHidden(el)) continue;
 				if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
 				const r = el.getBoundingClientRect();
 				if (r.width <= 1 || r.height <= 1) continue;
-				const label = (el.innerText || el.value || el.getAttribute("aria-label") || el.id || el.tagName).trim();
-				if (DESTRUCTIVE.test(label)) continue;
-				candidates.push({ el, selector: buildSelector(el, i), label: label.slice(0, 60) });
-				if (candidates.length >= ${Math.max(1, Math.min(5, Number(maxProbes) || 3))}) break;
+				candidateCount += 1;
+				const selector = buildSelector(el, i);
+				const label = (el.innerText || el.value || el.getAttribute("aria-label") || el.id || el.tagName).trim().slice(0, 60);
+				if (DESTRUCTIVE.test(label)) {
+					if (skipped.length < 24) {
+						skipped.push({ selector, label, reason: "destructive_label_filtered" });
+					}
+					continue;
+				}
+				if (candidates.length >= maxLimit) {
+					if (skipped.length < 24) {
+						skipped.push({ selector, label, reason: "probe_limit_reached" });
+					}
+					continue;
+				}
+				candidates.push({ el, selector, label });
 			}
 
 			for (const cand of candidates) {
@@ -414,7 +432,10 @@ async function probePageInteractions(win, consoleErrorsRef, maxProbes = 3) {
 					window.__RTS_PROBE_PAGE_ERRORS__.push(err && err.message ? err.message : String(err));
 				}
 				await new Promise((r) => setTimeout(r, 120));
-				await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+				await Promise.race([
+					new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+					new Promise((r) => setTimeout(r, 120)),
+				]);
 				const after = snapshotState(cand.el);
 				const pageErrorsAdded = Math.max(0, after.errLen - before.errLen);
 				const changed = after.sig !== before.sig || dialogTriggered;
@@ -427,12 +448,19 @@ async function probePageInteractions(win, consoleErrorsRef, maxProbes = 3) {
 					pageErrorsAdded,
 				});
 			}
+			return {
+				results,
+				coverage: {
+					candidateCount,
+					clickedCount: results.length,
+					skipped,
+				},
+			};
 		} finally {
 			window.alert = origAlert;
 			window.confirm = origConfirm;
 			window.prompt = origPrompt;
 		}
-		return results;
 	})()`, true);
 }
 
@@ -598,11 +626,12 @@ async function runElectronBrowserProbe(spec, deps) {
 	const deadlineAt = startedAt + timeoutMs;
 	const remainingMs = () => Math.max(250, deadlineAt - Date.now());
 
-	win.webContents.on("console-message", (evt, legacyLevel, legacyMessage, legacyLine, legacySourceId) => {
-		const level = typeof evt?.level === "number" ? evt.level : legacyLevel;
-		const message = typeof evt?.message === "string" ? evt.message : legacyMessage;
-		const line = typeof evt?.lineNumber === "number" ? evt.lineNumber : legacyLine;
-		const sourceId = typeof evt?.sourceId === "string" ? evt.sourceId : legacySourceId;
+	win.webContents.on("console-message", (...args) => {
+		const evt = args[0];
+		const level = typeof evt?.level === "number" ? evt.level : args[1];
+		const message = typeof evt?.message === "string" ? evt.message : args[2];
+		const line = typeof evt?.lineNumber === "number" ? evt.lineNumber : args[3];
+		const sourceId = typeof evt?.sourceId === "string" ? evt.sourceId : args[4];
 		if (level >= 2 && consoleErrors.length < 40) {
 			consoleErrors.push(sourceId ? `${message} (${sourceId}:${line})` : String(message));
 		}
@@ -631,6 +660,10 @@ async function runElectronBrowserProbe(spec, deps) {
 	let loadStatus = "loaded";
 	let loadError;
 	let title = "";
+	let pageErrors = [];
+	const stages = {};
+	let timeoutPhase;
+	let interactionCoverage = { candidateCount: 0, clickedCount: 0, skipped: [] };
 	const viewportResults = [];
 	const interactions = [];
 	const motionResult = {
@@ -651,188 +684,333 @@ async function runElectronBrowserProbe(spec, deps) {
 		]);
 
 	try {
-		await withTimeout(
-			new Promise((resolveLoad) => {
-				let settled = false;
-				const finish = (status, errMsg) => {
-					if (settled) return;
-					settled = true;
-					loadStatus = status;
-					if (errMsg) loadError = errMsg;
-					resolveLoad();
-				};
-				win.webContents.once("did-finish-load", () => finish("loaded"));
-				win.webContents.once("did-fail-load", (_e, errorCode, errorDesc) => {
-					if (errorCode === -3) return;
-					finish("failed", `${errorCode}: ${errorDesc}`);
-				});
-				void win.loadURL(targetUrl).catch((err) => {
-					finish("failed", err && err.message ? err.message : String(err));
-				});
-			}),
-			remainingMs(),
-		);
+		// Stage 1: Navigate
+		const navStartedAt = Date.now();
+		try {
+			await withTimeout(
+				new Promise((resolveLoad) => {
+					let settled = false;
+					const finish = (status, errMsg) => {
+						if (settled) return;
+						settled = true;
+						loadStatus = status;
+						if (errMsg) loadError = errMsg;
+						resolveLoad();
+					};
+					win.webContents.once("did-finish-load", () => finish("loaded"));
+					win.webContents.once("did-fail-load", (_e, errorCode, errorDesc) => {
+						if (errorCode === -3) return;
+						finish("failed", `${errorCode}: ${errorDesc}`);
+					});
+					void win.loadURL(targetUrl).catch((err) => {
+						finish("failed", err && err.message ? err.message : String(err));
+					});
+				}),
+				remainingMs(),
+			);
+			stages.navigate = {
+				status: loadStatus === "loaded" ? "ok" : "failed",
+				durationMs: Math.max(0, Date.now() - navStartedAt),
+				deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+				...(loadError ? { error: loadError } : {}),
+			};
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			const isTimeout = /timed out/i.test(msg);
+			loadStatus = isTimeout ? "timed_out" : "failed";
+			loadError = msg;
+			if (isTimeout) timeoutPhase = "navigate";
+			stages.navigate = {
+				status: isTimeout ? "timed_out" : "failed",
+				durationMs: Math.max(0, Date.now() - navStartedAt),
+				deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+				error: msg,
+			};
+		}
 
-		let pageErrors = [];
-
-		for (const vp of viewports) {
-			if (Date.now() >= deadlineAt) break;
-			win.setContentSize(vp.width, vp.height);
-			await settleFrame(win, 110);
-			const telemetry = await withTimeout(collectViewportTelemetry(win), remainingMs());
-			if (!title && telemetry.title) {
-				title = telemetry.title;
-			}
-			pageErrors = telemetry.pageErrors;
-
-			const img = await withTimeout(win.webContents.capturePage(), remainingMs());
-			const pngBuf = img.toPNG();
-			const rawSize = img.getSize();
-			const rawBitmap = img.toBitmap();
-			let blankInfo = analyzeBitmapBlankness(rawBitmap, rawSize.width, rawSize.height);
-
-			// Prevent false blank alerts on tiny visible widgets/icons inside a large viewport by verifying painted rect pixels.
-			if (blankInfo.blankFrame && !telemetry.rootHidden && telemetry.visibleElementCount > 0 && telemetry.paintRect) {
-				const pr = telemetry.paintRect;
-				const scaleX = rawSize.width > 0 ? rawSize.width / vp.width : 1;
-				const scaleY = rawSize.height > 0 ? rawSize.height / vp.height : 1;
-				const cropX = Math.max(0, Math.floor(pr.x * scaleX));
-				const cropY = Math.max(0, Math.floor(pr.y * scaleY));
-				const cropW = Math.min(rawSize.width - cropX, Math.max(1, Math.ceil(pr.width * scaleX)));
-				const cropH = Math.min(rawSize.height - cropY, Math.max(1, Math.ceil(pr.height * scaleY)));
-				if (cropW >= 2 && cropH >= 2) {
-					try {
-						const croppedImg = img.crop({ x: cropX, y: cropY, width: cropW, height: cropH });
-						const croppedSize = croppedImg.getSize();
-						const croppedBlank = analyzeBitmapBlankness(
-							croppedImg.toBitmap(),
-							croppedSize.width,
-							croppedSize.height,
-						);
-						if (!croppedBlank.blankFrame) {
-							blankInfo = croppedBlank;
-						}
-					} catch {
-						// Keep full-frame blankInfo if crop bounds fall outside captured bitmap
+		// Stage 2: Viewports
+		const vpStartedAt = Date.now();
+		if (loadStatus !== "loaded") {
+			stages.viewports = {
+				status: "skipped",
+				durationMs: 0,
+				deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+			};
+		} else {
+			try {
+				for (const vp of viewports) {
+					if (Date.now() >= deadlineAt) {
+						throw new Error(`Runtime probe timed out after ${remainingMs()}ms`);
 					}
+					win.setContentSize(vp.width, vp.height);
+					await settleFrame(win, 110);
+					const telemetry = await withTimeout(collectViewportTelemetry(win), remainingMs());
+					if (!title && telemetry.title) {
+						title = telemetry.title;
+					}
+					if (Array.isArray(telemetry.pageErrors) && telemetry.pageErrors.length > pageErrors.length) {
+						pageErrors = telemetry.pageErrors;
+					}
+
+					const img = await withTimeout(win.webContents.capturePage(), remainingMs());
+					const pngBuf = img.toPNG();
+					const rawSize = img.getSize();
+					const rawBitmap = img.toBitmap();
+					let blankInfo = analyzeBitmapBlankness(rawBitmap, rawSize.width, rawSize.height);
+
+					// Prevent false blank alerts on tiny visible widgets/icons inside a large viewport by verifying painted rect pixels.
+					if (blankInfo.blankFrame && !telemetry.rootHidden && telemetry.visibleElementCount > 0 && telemetry.paintRect) {
+						const pr = telemetry.paintRect;
+						const scaleX = rawSize.width > 0 ? rawSize.width / vp.width : 1;
+						const scaleY = rawSize.height > 0 ? rawSize.height / vp.height : 1;
+						const cropX = Math.max(0, Math.floor(pr.x * scaleX));
+						const cropY = Math.max(0, Math.floor(pr.y * scaleY));
+						const cropW = Math.min(rawSize.width - cropX, Math.max(1, Math.ceil(pr.width * scaleX)));
+						const cropH = Math.min(rawSize.height - cropY, Math.max(1, Math.ceil(pr.height * scaleY)));
+						if (cropW >= 2 && cropH >= 2) {
+							try {
+								const croppedImg = img.crop({ x: cropX, y: cropY, width: cropW, height: cropH });
+								const croppedSize = croppedImg.getSize();
+								const croppedBlank = analyzeBitmapBlankness(
+									croppedImg.toBitmap(),
+									croppedSize.width,
+									croppedSize.height,
+								);
+								if (!croppedBlank.blankFrame) {
+									blankInfo = croppedBlank;
+								}
+							} catch {
+								// Keep full-frame blankInfo if crop bounds fall outside captured bitmap
+							}
+						}
+					}
+
+					const screenshotPath = path.join(outputDir, `${vp.name}.png`);
+					fs.writeFileSync(screenshotPath, pngBuf);
+
+					viewportResults.push({
+						name: vp.name,
+						width: vp.width,
+						height: vp.height,
+						screenshotPath,
+						screenshotSha256: sha256Hex(pngBuf),
+						blankFrame: blankInfo.blankFrame,
+						monochromeRatio: blankInfo.monochromeRatio,
+						visibleElementCount: telemetry.visibleElementCount,
+						rootHidden: telemetry.rootHidden,
+						rootRect: telemetry.rootRect,
+						horizontalOverflowPx: telemetry.horizontalOverflowPx,
+						clippedInteractiveCount: telemetry.clippedInteractiveCount,
+						occludedInteractiveCount: telemetry.occludedInteractiveCount,
+						occludedSamples: telemetry.occludedSamples,
+					});
+				}
+				stages.viewports = {
+					status: "ok",
+					durationMs: Math.max(0, Date.now() - vpStartedAt),
+					deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+				};
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				const isTimeout = /timed out/i.test(msg);
+				stages.viewports = {
+					status: isTimeout ? "timed_out" : "failed",
+					durationMs: Math.max(0, Date.now() - vpStartedAt),
+					deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+					error: msg,
+				};
+				if (viewportResults.length === 0) {
+					loadStatus = isTimeout ? "timed_out" : "failed";
+					loadError = loadError || msg;
+					if (isTimeout && !timeoutPhase) timeoutPhase = "viewports";
 				}
 			}
-
-			const screenshotPath = path.join(outputDir, `${vp.name}.png`);
-			fs.writeFileSync(screenshotPath, pngBuf);
-
-			viewportResults.push({
-				name: vp.name,
-				width: vp.width,
-				height: vp.height,
-				screenshotPath,
-				screenshotSha256: sha256Hex(pngBuf),
-				blankFrame: blankInfo.blankFrame,
-				monochromeRatio: blankInfo.monochromeRatio,
-				visibleElementCount: telemetry.visibleElementCount,
-				rootHidden: telemetry.rootHidden,
-				rootRect: telemetry.rootRect,
-				horizontalOverflowPx: telemetry.horizontalOverflowPx,
-				clippedInteractiveCount: telemetry.clippedInteractiveCount,
-				occludedInteractiveCount: telemetry.occludedInteractiveCount,
-				occludedSamples: telemetry.occludedSamples,
-			});
 		}
 
 		// Reset to first desktop viewport for motion & interaction probes
-		if (Date.now() < deadlineAt) {
+		if (loadStatus === "loaded" && Date.now() < deadlineAt) {
 			win.setContentSize(firstVp.width, firstVp.height);
 			await settleFrame(win, 60);
 		}
 
-		if (probeMotion && loadStatus === "loaded" && Date.now() + 200 < deadlineAt) {
-			const snap0 = await withTimeout(sampleMotionTargets(win), remainingMs());
-			if (snap0.hasSvgOrCanvas || snap0.animatedElementCount > 0) {
-				motionResult.checked = true;
-				motionResult.animatedElementCount = snap0.animatedElementCount;
-				const img0 = await withTimeout(win.webContents.capturePage(), remainingMs());
-				const sz0 = img0.getSize();
-				const buf0 = img0.toBitmap();
-				const frame0Path = path.join(outputDir, "motion-t0.png");
-				fs.writeFileSync(frame0Path, img0.toPNG());
-				motionResult.frame0Path = frame0Path;
+		// Stage 3: Motion
+		const motionStartedAt = Date.now();
+		if (!probeMotion || loadStatus !== "loaded") {
+			stages.motion = {
+				status: "skipped",
+				durationMs: 0,
+				deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+			};
+		} else if (Date.now() + 200 >= deadlineAt) {
+			const msg = "Deadline exhausted before motion stage";
+			stages.motion = {
+				status: "timed_out",
+				durationMs: 0,
+				deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+				error: msg,
+			};
+			if (!timeoutPhase) timeoutPhase = "motion";
+			if (!loadError) loadError = msg;
+		} else {
+			try {
+				const t0At = Date.now();
+				const snap0 = await withTimeout(sampleMotionTargets(win), remainingMs());
+				if (snap0.hasSvgOrCanvas || snap0.animatedElementCount > 0) {
+					motionResult.checked = true;
+					motionResult.animatedElementCount = snap0.animatedElementCount;
+					const img0 = await withTimeout(win.webContents.capturePage(), remainingMs());
+					const sz0 = img0.getSize();
+					const buf0 = img0.toBitmap();
 
-				const waitMs = Math.min(motionDelayMs, Math.max(120, remainingMs() - 180));
-				await new Promise((r) => setTimeout(r, waitMs));
-				await settleFrame(win, 0);
+					const waitMs = Math.min(motionDelayMs, Math.max(120, remainingMs() - 180));
+					const elapsedBeforeSleep = Date.now() - t0At;
+					const sleepMs = Math.max(80, waitMs - elapsedBeforeSleep);
+					await new Promise((r) => setTimeout(r, sleepMs));
+					await settleFrame(win, 0);
 
-				const snap1 = await withTimeout(sampleMotionTargets(win), remainingMs());
-				const img1 = await withTimeout(win.webContents.capturePage(), remainingMs());
-				const buf1 = img1.toBitmap();
-				const frame1Path = path.join(outputDir, "motion-t1.png");
-				fs.writeFileSync(frame1Path, img1.toPNG());
-				motionResult.frame1Path = frame1Path;
+					const snap1 = await withTimeout(sampleMotionTargets(win), remainingMs());
+					const img1 = await withTimeout(win.webContents.capturePage(), remainingMs());
+					const buf1 = img1.toBitmap();
+					const frame0Path = path.join(outputDir, "motion-t0.png");
+					const frame1Path = path.join(outputDir, "motion-t1.png");
+					fs.writeFileSync(frame0Path, img0.toPNG());
+					fs.writeFileSync(frame1Path, img1.toPNG());
+					motionResult.frame0Path = frame0Path;
+					motionResult.frame1Path = frame1Path;
 
-				motionResult.framePixelDiffRatio = computeBitmapDiffRatio(buf0, buf1, sz0.width, sz0.height);
+					motionResult.framePixelDiffRatio = computeBitmapDiffRatio(buf0, buf1, sz0.width, sz0.height);
 
-				const byKey0 = new Map(snap0.samples.map((s) => [s.key, s]));
-				let maxTranslationPx = 0;
-				let maxRotationDeg = 0;
-				for (const s1 of snap1.samples) {
-					const s0 = byKey0.get(s1.key);
-					if (!s0) continue;
-					const dist = Math.hypot(s1.cx - s0.cx, s1.cy - s0.cy);
-					if (dist > maxTranslationPx) maxTranslationPx = dist;
-					const dAng = circularAngleDelta(s1.angleDeg, s0.angleDeg);
-					if (dAng > maxRotationDeg) maxRotationDeg = dAng;
+					const byKey0 = new Map(snap0.samples.map((s) => [s.key, s]));
+					let maxTranslationPx = 0;
+					let maxRotationDeg = 0;
+					for (const s1 of snap1.samples) {
+						const s0 = byKey0.get(s1.key);
+						if (!s0) continue;
+						const dist = Math.hypot(s1.cx - s0.cx, s1.cy - s0.cy);
+						if (dist > maxTranslationPx) maxTranslationPx = dist;
+						const dAng = circularAngleDelta(s1.angleDeg, s0.angleDeg);
+						if (dAng > maxRotationDeg) maxRotationDeg = dAng;
+					}
+					motionResult.maxTranslationPx = Number(maxTranslationPx.toFixed(2));
+					motionResult.maxRotationDeg = Number(maxRotationDeg.toFixed(2));
+					motionResult.primaryTargetDisplaced = maxTranslationPx >= 2;
+
+					const visualAnimated =
+						snap0.animatedElementCount > 0 ||
+						snap1.animatedElementCount > 0 ||
+						motionResult.maxRotationDeg >= 5 ||
+						motionResult.framePixelDiffRatio >= 0.002;
+					if (
+						visualAnimated &&
+						!motionResult.primaryTargetDisplaced &&
+						(motionResult.maxRotationDeg >= 5 || motionResult.framePixelDiffRatio >= 0.002)
+					) {
+						motionResult.stationarySpinDetected = true;
+					}
 				}
-				motionResult.maxTranslationPx = Number(maxTranslationPx.toFixed(2));
-				motionResult.maxRotationDeg = Number(maxRotationDeg.toFixed(2));
-				motionResult.primaryTargetDisplaced = maxTranslationPx >= 2;
-
-				const visualAnimated =
-					snap0.animatedElementCount > 0 ||
-					snap1.animatedElementCount > 0 ||
-					motionResult.maxRotationDeg >= 5 ||
-					motionResult.framePixelDiffRatio >= 0.002;
-				if (visualAnimated && !motionResult.primaryTargetDisplaced && (motionResult.maxRotationDeg >= 5 || motionResult.framePixelDiffRatio >= 0.002)) {
-					motionResult.stationarySpinDetected = true;
-				}
+				stages.motion = {
+					status: "ok",
+					durationMs: Math.max(0, Date.now() - motionStartedAt),
+					deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+				};
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				const isTimeout = /timed out/i.test(msg);
+				stages.motion = {
+					status: isTimeout ? "timed_out" : "failed",
+					durationMs: Math.max(0, Date.now() - motionStartedAt),
+					deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+					error: msg,
+				};
+				if (isTimeout && !timeoutPhase) timeoutPhase = "motion";
+				if (!loadError) loadError = msg;
 			}
 		}
 
-		if (probeInteractions && loadStatus === "loaded" && Date.now() + 200 < deadlineAt) {
-			const consoleCountBefore = consoleErrors.length;
-			const rawClicks = await withTimeout(probePageInteractions(win, true, 3), remainingMs());
-			const consoleErrorsAddedTotal = Math.max(0, consoleErrors.length - consoleCountBefore);
-			for (let idx = 0; idx < rawClicks.length; idx += 1) {
-				const item = rawClicks[idx];
-				const consoleAdded = idx === rawClicks.length - 1 ? consoleErrorsAddedTotal : 0;
-				const noOp =
-					!item.domMutated &&
-					!item.stateChanged &&
-					consoleAdded === 0 &&
-					(item.pageErrorsAdded || 0) === 0;
-				interactions.push({
-					selector: item.selector,
-					label: item.label,
-					clicked: Boolean(item.clicked),
-					domMutated: Boolean(item.domMutated),
-					stateChanged: Boolean(item.stateChanged),
-					consoleErrorsAdded: consoleAdded,
-					pageErrorsAdded: Number(item.pageErrorsAdded || 0),
-					noOp,
-				});
-			}
-			const latestErrors = await win.webContents
-				.executeJavaScript(`Array.isArray(window.__RTS_PROBE_PAGE_ERRORS__) ? window.__RTS_PROBE_PAGE_ERRORS__ : []`, true)
-				.catch(() => pageErrors);
-			if (Array.isArray(latestErrors) && latestErrors.length > pageErrors.length) {
-				pageErrors = latestErrors;
+		// Stage 4: Interactions
+		const intStartedAt = Date.now();
+		if (!probeInteractions || loadStatus !== "loaded") {
+			stages.interactions = {
+				status: "skipped",
+				durationMs: 0,
+				deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+			};
+		} else if (Date.now() + 200 >= deadlineAt) {
+			const msg = "Deadline exhausted before interactions stage";
+			stages.interactions = {
+				status: "timed_out",
+				durationMs: 0,
+				deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+				error: msg,
+			};
+			if (!timeoutPhase) timeoutPhase = "interactions";
+			if (!loadError) loadError = msg;
+		} else {
+			try {
+				const consoleCountBefore = consoleErrors.length;
+				const probed = await withTimeout(probePageInteractions(win, true, 3), remainingMs());
+				const rawClicks = Array.isArray(probed?.results) ? probed.results : Array.isArray(probed) ? probed : [];
+				if (probed?.coverage && typeof probed.coverage === "object") {
+					interactionCoverage = {
+						candidateCount: Number(probed.coverage.candidateCount || 0),
+						clickedCount: Number(probed.coverage.clickedCount || 0),
+						skipped: Array.isArray(probed.coverage.skipped) ? probed.coverage.skipped : [],
+					};
+				}
+				const consoleErrorsAddedTotal = Math.max(0, consoleErrors.length - consoleCountBefore);
+				for (let idx = 0; idx < rawClicks.length; idx += 1) {
+					const item = rawClicks[idx];
+					const consoleAdded = idx === rawClicks.length - 1 ? consoleErrorsAddedTotal : 0;
+					const noOp =
+						!item.domMutated &&
+						!item.stateChanged &&
+						consoleAdded === 0 &&
+						(item.pageErrorsAdded || 0) === 0;
+					interactions.push({
+						selector: item.selector,
+						label: item.label,
+						clicked: Boolean(item.clicked),
+						domMutated: Boolean(item.domMutated),
+						stateChanged: Boolean(item.stateChanged),
+						consoleErrorsAdded: consoleAdded,
+						pageErrorsAdded: Number(item.pageErrorsAdded || 0),
+						noOp,
+					});
+				}
+				const latestErrors = await win.webContents
+					.executeJavaScript(`Array.isArray(window.__RTS_PROBE_PAGE_ERRORS__) ? window.__RTS_PROBE_PAGE_ERRORS__ : []`, true)
+					.catch(() => pageErrors);
+				if (Array.isArray(latestErrors) && latestErrors.length > pageErrors.length) {
+					pageErrors = latestErrors;
+				}
+				stages.interactions = {
+					status: "ok",
+					durationMs: Math.max(0, Date.now() - intStartedAt),
+					deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+				};
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				const isTimeout = /timed out/i.test(msg);
+				stages.interactions = {
+					status: isTimeout ? "timed_out" : "failed",
+					durationMs: Math.max(0, Date.now() - intStartedAt),
+					deadlineRemainingMs: Math.max(0, deadlineAt - Date.now()),
+					error: msg,
+				};
+				if (isTimeout && !timeoutPhase) timeoutPhase = "interactions";
+				if (!loadError) loadError = msg;
 			}
 		}
 
 		return {
-			ok: loadStatus === "loaded",
+			ok: loadStatus === "loaded" && !timeoutPhase,
 			url: targetUrl,
 			probeVersion: PROBE_VERSION,
 			loadStatus,
 			...(loadError ? { loadError } : {}),
+			stages,
+			...(timeoutPhase ? { timeoutPhase } : {}),
+			interactionCoverage,
 			title,
 			outputDir,
 			blockedExternalRequests,
@@ -846,17 +1024,21 @@ async function runElectronBrowserProbe(spec, deps) {
 		};
 	} catch (err) {
 		const isTimeout = err instanceof Error && /timed out/i.test(err.message);
+		const fatalPhase = timeoutPhase || (stages.navigate ? "viewports" : "navigate");
 		return {
 			ok: false,
 			url: targetUrl,
 			probeVersion: PROBE_VERSION,
-			loadStatus: isTimeout ? "timed_out" : "failed",
+			loadStatus: viewportResults.length > 0 && loadStatus === "loaded" ? "loaded" : isTimeout ? "timed_out" : "failed",
 			loadError: err instanceof Error ? err.message : String(err),
+			stages,
+			...(isTimeout ? { timeoutPhase: fatalPhase } : {}),
+			interactionCoverage,
 			title,
 			outputDir,
 			blockedExternalRequests,
 			consoleErrors,
-			pageErrors: [],
+			pageErrors,
 			failedLocalRequests,
 			viewports: viewportResults,
 			interactions,

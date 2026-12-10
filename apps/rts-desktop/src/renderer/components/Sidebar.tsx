@@ -8,18 +8,22 @@ import {
 	type SessionType,
 	type SettingsTabId,
 	type ThreadRecord,
+	type ThreadTrashRecord,
 	UNBOUND_WORKSPACE_ID,
 	type WorkspaceMetaEntry,
 	type WorkspaceMountRecord,
+	type WorkspaceTempArtifactsResult,
 } from "../types.ts";
 import { formatRelativeTime } from "../utils/format.ts";
 import {
 	ChevronIcon,
 	EditIcon,
 	FolderIcon,
+	LayersIcon,
 	MoreIcon,
 	PinIcon,
 	PlusIcon,
+	RefreshIcon,
 	SearchIcon,
 	SettingsIcon,
 	TrashIcon,
@@ -43,6 +47,9 @@ interface SidebarProps {
 	onSelectThread: (threadId: string) => void;
 	onCreateThread: (workspaceId?: string) => void;
 	onDeleteThread: (threadId: string) => void;
+	onArchiveThread?: (threadId: string) => void;
+	onUnarchiveThread?: (threadId: string) => Promise<void> | void;
+	onRestoreTrashThread?: (threadId: string) => Promise<void> | void;
 	onRenameThread: (threadId: string, nextTitle: string) => Promise<void>;
 	onSelectCampaign: (campaignId: string) => void;
 	onNewCampaignDraft: (workspaceId?: string) => void;
@@ -110,6 +117,9 @@ export function Sidebar({
 	onSelectThread,
 	onCreateThread,
 	onDeleteThread,
+	onArchiveThread,
+	onUnarchiveThread,
+	onRestoreTrashThread,
 	onRenameThread,
 	onSelectCampaign,
 	onNewCampaignDraft,
@@ -127,6 +137,92 @@ export function Sidebar({
 	const [renameText, setRenameText] = useState("");
 	const [expandedAllWs, setExpandedAllWs] = useState<Record<string, boolean>>({});
 	const [actionErr, setActionErr] = useState<string | null>(null);
+	const [storageOpen, setStorageOpen] = useState(false);
+	const [storageTab, setStorageTab] = useState<"archived" | "trash">("archived");
+	const [storageLoading, setStorageLoading] = useState(false);
+	const [archivedThreads, setArchivedThreads] = useState<ThreadRecord[]>([]);
+	const [trashThreads, setTrashThreads] = useState<ThreadTrashRecord[]>([]);
+	const [storageErr, setStorageErr] = useState<string | null>(null);
+	const [tempStateByWs, setTempStateByWs] = useState<
+		Record<
+			string,
+			{
+				loading?: boolean;
+				cleaning?: boolean;
+				scan?: WorkspaceTempArtifactsResult;
+				message?: string;
+				error?: string;
+			}
+		>
+	>({});
+
+	const loadStorageData = async () => {
+		setStorageLoading(true);
+		setStorageErr(null);
+		try {
+			const [allRes, trashRes] = await Promise.all([
+				desktopApi.listThreads(undefined, { includeArchived: true }),
+				desktopApi.listThreadTrash(),
+			]);
+			setArchivedThreads(allRes.threads.filter((t) => Boolean(t.archivedAt)));
+			setTrashThreads(trashRes.threads);
+		} catch (err) {
+			setStorageErr(err instanceof Error ? err.message : String(err));
+		} finally {
+			setStorageLoading(false);
+		}
+	};
+
+	const formatTempBytes = (bytes: number) => {
+		if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+		if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+		return `${bytes} B`;
+	};
+
+	const handleScanTemps = async (workspaceId: string) => {
+		setTempStateByWs((prev) => ({
+			...prev,
+			[workspaceId]: { loading: true },
+		}));
+		try {
+			const scan = await desktopApi.listWorkspaceTempArtifacts(workspaceId);
+			setTempStateByWs((prev) => ({
+				...prev,
+				[workspaceId]: {
+					scan,
+					...(scan.artifacts.length === 0 ? { message: "目录很干净，没有临时缓存" } : {}),
+				},
+			}));
+		} catch (err) {
+			setTempStateByWs((prev) => ({
+				...prev,
+				[workspaceId]: { error: err instanceof Error ? err.message : String(err) },
+			}));
+		}
+	};
+
+	const handleCleanTemps = async (workspaceId: string, paths: string[]) => {
+		setTempStateByWs((prev) => ({
+			...prev,
+			[workspaceId]: { ...prev[workspaceId], cleaning: true, error: undefined },
+		}));
+		try {
+			const res = await desktopApi.cleanWorkspaceTempArtifacts(workspaceId, { paths, dryRun: false });
+			setTempStateByWs((prev) => ({
+				...prev,
+				[workspaceId]: {
+					message: res.executed
+						? `已清理 ${res.artifacts.length} 项（释放 ${formatTempBytes(res.totalBytes)}）`
+						: "没有可清理项目",
+				},
+			}));
+		} catch (err) {
+			setTempStateByWs((prev) => ({
+				...prev,
+				[workspaceId]: { ...prev[workspaceId], cleaning: false, error: err instanceof Error ? err.message : String(err) },
+			}));
+		}
+	};
 
 	const { threadsByWs, unboundThreads } = useMemo(() => {
 		const map = new Map<string, ThreadRecord[]>();
@@ -347,14 +443,34 @@ export function Sidebar({
 					>
 						<EditIcon size={12} />
 					</button>
+					{onArchiveThread && (
+						<button
+							type="button"
+							className="thread-action-btn"
+							data-testid={`thread-archive-${thr.threadId}`}
+							onClick={(e) => {
+								e.stopPropagation();
+								onArchiveThread(thr.threadId);
+								if (storageOpen) {
+									setTimeout(() => void loadStorageData(), 150);
+								}
+							}}
+							title="归档会话（从列表收起，随时可还原）"
+						>
+							<LayersIcon size={12} />
+						</button>
+					)}
 					<button
 						type="button"
 						className="thread-delete-btn"
 						onClick={(e) => {
 							e.stopPropagation();
 							onDeleteThread(thr.threadId);
+							if (storageOpen) {
+								setTimeout(() => void loadStorageData(), 150);
+							}
 						}}
-						title="删除会话与工作副本"
+						title="移入回收站（14 天内可恢复）"
 					>
 						<TrashIcon size={12} />
 					</button>
@@ -702,6 +818,15 @@ export function Sidebar({
 													</button>
 													<button
 														type="button"
+														className="btn-secondary btn-xs"
+														data-testid={`ws-scan-temps-${ws.workspaceId}`}
+														disabled={Boolean(tempStateByWs[ws.workspaceId]?.loading)}
+														onClick={() => void handleScanTemps(ws.workspaceId)}
+													>
+														<span>{tempStateByWs[ws.workspaceId]?.loading ? "扫描中…" : "清理缓存"}</span>
+													</button>
+													<button
+														type="button"
 														className={`btn-danger-ghost btn-xs ${confirmRemoveWsId === ws.workspaceId ? "is-armed" : ""}`}
 														onClick={() => {
 															if (confirmRemoveWsId === ws.workspaceId) {
@@ -716,6 +841,50 @@ export function Sidebar({
 														<span>{confirmRemoveWsId === ws.workspaceId ? "确认移除?" : "移除"}</span>
 													</button>
 												</div>
+												{tempStateByWs[ws.workspaceId] && !tempStateByWs[ws.workspaceId].loading && (
+													<div className="ws-temp-clean-box">
+														{tempStateByWs[ws.workspaceId].error ? (
+															<span className="ws-temp-msg is-err">{tempStateByWs[ws.workspaceId].error}</span>
+														) : tempStateByWs[ws.workspaceId].message ? (
+															<span className="ws-temp-msg">{tempStateByWs[ws.workspaceId].message}</span>
+														) : tempStateByWs[ws.workspaceId].scan && tempStateByWs[ws.workspaceId].scan!.artifacts.length > 0 ? (
+															<>
+																<span className="ws-temp-msg">
+																	检测到 {tempStateByWs[ws.workspaceId].scan!.artifacts.length} 项临时缓存（
+																	{formatTempBytes(tempStateByWs[ws.workspaceId].scan!.totalBytes)}）
+																</span>
+																<div className="ws-temp-actions">
+																	<button
+																		type="button"
+																		className="btn-mono-primary btn-xs"
+																		disabled={Boolean(tempStateByWs[ws.workspaceId].cleaning)}
+																		onClick={() =>
+																			void handleCleanTemps(
+																				ws.workspaceId,
+																				tempStateByWs[ws.workspaceId].scan!.artifacts.map((a) => a.path),
+																			)
+																		}
+																	>
+																		{tempStateByWs[ws.workspaceId].cleaning ? "清理中…" : "确认清理"}
+																	</button>
+																	<button
+																		type="button"
+																		className="btn-secondary btn-xs"
+																		onClick={() =>
+																			setTempStateByWs((prev) => {
+																				const next = { ...prev };
+																				delete next[ws.workspaceId];
+																				return next;
+																			})
+																		}
+																	>
+																		取消
+																	</button>
+																</div>
+															</>
+														) : null}
+													</div>
+												)}
 											</div>
 										)}
 
@@ -839,7 +1008,113 @@ export function Sidebar({
 				)}
 			</div>
 
+			{storageOpen && (
+				<div className="sidebar-storage-drawer" data-testid="sidebar-storage-drawer">
+					<div className="storage-drawer-head">
+						<div className="storage-tabs" role="tablist">
+							<button
+								type="button"
+								className={`storage-tab-btn ${storageTab === "archived" ? "is-active" : ""}`}
+								onClick={() => setStorageTab("archived")}
+							>
+								已归档 ({archivedThreads.length})
+							</button>
+							<button
+								type="button"
+								className={`storage-tab-btn ${storageTab === "trash" ? "is-active" : ""}`}
+								onClick={() => setStorageTab("trash")}
+							>
+								回收站 ({trashThreads.length})
+							</button>
+						</div>
+						<button
+							type="button"
+							className="icon-btn-tiny"
+							onClick={() => void loadStorageData()}
+							title="刷新收纳箱"
+							disabled={storageLoading}
+						>
+							<RefreshIcon size={12} />
+						</button>
+					</div>
+					{storageErr && <div className="sidebar-err-banner">{storageErr}</div>}
+					<div className="storage-list">
+						{storageLoading ? (
+							<div className="storage-empty">读取中…</div>
+						) : storageTab === "archived" ? (
+							archivedThreads.length === 0 ? (
+								<div className="storage-empty">没有已归档会话</div>
+							) : (
+								archivedThreads.map((thr) => (
+									<div key={thr.threadId} className="storage-item">
+										<div className="storage-item-meta">
+											<div className="storage-item-title" title={thr.title}>
+												{thr.title}
+											</div>
+											<div className="storage-item-sub">{formatRelativeTime(thr.updatedAt)}</div>
+										</div>
+										<div className="storage-item-actions">
+											{onUnarchiveThread && (
+												<button
+													type="button"
+													className="btn-secondary btn-xs"
+													onClick={() =>
+														void Promise.resolve(onUnarchiveThread(thr.threadId)).then(() => loadStorageData())
+													}
+												>
+													还原
+												</button>
+											)}
+										</div>
+									</div>
+								))
+							)
+						) : trashThreads.length === 0 ? (
+							<div className="storage-empty">回收站为空</div>
+						) : (
+							trashThreads.map((item) => (
+								<div key={item.threadId} className="storage-item">
+									<div className="storage-item-meta">
+										<div className="storage-item-title" title={item.title}>
+											{item.title}
+										</div>
+										<div className="storage-item-sub">删除于 {formatRelativeTime(item.deletedAt)}</div>
+									</div>
+									<div className="storage-item-actions">
+										{onRestoreTrashThread && (
+											<button
+												type="button"
+												className="btn-secondary btn-xs"
+												onClick={() =>
+													void Promise.resolve(onRestoreTrashThread(item.threadId)).then(() => loadStorageData())
+												}
+											>
+												恢复
+											</button>
+										)}
+									</div>
+								</div>
+							))
+						)}
+					</div>
+				</div>
+			)}
+
 			<footer className="sidebar-footer">
+				<button
+					type="button"
+					className={`footer-btn ${storageOpen ? "is-active" : ""}`}
+					data-testid="sidebar-storage-btn"
+					title="查看已归档会话和 14 天回收站"
+					onClick={() => {
+						const next = !storageOpen;
+						setStorageOpen(next);
+						if (next) void loadStorageData();
+					}}
+				>
+					<LayersIcon size={14} />
+					<span>收纳箱</span>
+				</button>
 				<button type="button" className="footer-btn" title="设置" onClick={() => onOpenSettings("general")}>
 					<SettingsIcon size={14} />
 					<span>设置</span>

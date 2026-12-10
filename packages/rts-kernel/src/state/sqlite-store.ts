@@ -333,6 +333,24 @@ interface FogSummaryRow {
 	total_baseline_tokens: number;
 }
 
+const trashTables = [
+	["threads", "thread_id"],
+	["thread_messages", "thread_id"],
+	["thread_attachments", "thread_id"],
+	["thread_questions", "thread_id"],
+	["thread_approvals", "thread_id"],
+	["thread_events", "thread_id"],
+	["thread_event_cursors", "thread_id"],
+	["turn_checkpoints", "thread_id"],
+	["turn_rewind_ops", "thread_id"],
+	["thread_mutation_receipts", "thread_id"],
+	["thread_apply_ops", "thread_id"],
+	["thread_findings", "thread_id"],
+	["red_blue_check_runs", "conversation_id"],
+	["red_blue_messages", "conversation_id"],
+	["thread_verification_receipts", "thread_id"],
+	["thread_review_budget", "thread_id"],
+] as const;
 export class SqliteStore {
 	private readonly db: DatabaseSync;
 	private readonly ownerLease?: RuntimeOwnerLock;
@@ -1060,7 +1078,14 @@ export class SqliteStore {
 			["red_blue_status", "TEXT NOT NULL DEFAULT 'idle'"],
 			["active_plan_json", "TEXT"],
 		]);
-		ensureColumns("threads", [["baseline_id", "TEXT"]]);
+		ensureColumns("threads", [
+			["baseline_id", "TEXT"],
+			["archived_at", "TEXT"],
+		]);
+		this.db.exec(`CREATE TABLE IF NOT EXISTS thread_trash(thread_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL,title TEXT NOT NULL,deleted_at TEXT NOT NULL,recoverable_until TEXT NOT NULL,session_file TEXT NOT NULL,snapshot_json TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS thread_audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,thread_id TEXT NOT NULL,workspace_id TEXT NOT NULL,action TEXT NOT NULL,title_snapshot TEXT NOT NULL,reason TEXT,decision_id TEXT,chosen_option_id TEXT,created_at TEXT NOT NULL);
+   CREATE INDEX IF NOT EXISTS idx_thread_audit_workspace ON thread_audit_log(workspace_id,id);
+   CREATE INDEX IF NOT EXISTS idx_trash_expiry ON thread_trash(recoverable_until);`);
 		ensureColumns("red_blue_check_runs", [["audit_json", "TEXT"]]);
 		this.db.exec(
 			"CREATE TABLE IF NOT EXISTS runtime_probe_receipts (owner_id TEXT NOT NULL, cache_key TEXT NOT NULL, result_json TEXT NOT NULL, PRIMARY KEY(owner_id, cache_key))",
@@ -4535,6 +4560,7 @@ export class SqliteStore {
 
 	private mapThreadRow(row: Record<string, unknown>): ThreadRecord {
 		return {
+			...(row.archived_at ? { archivedAt: String(row.archived_at) } : {}),
 			threadId: String(row.thread_id),
 			workspaceId: String(row.workspace_id),
 			title: String(row.title),
@@ -5024,24 +5050,157 @@ export class SqliteStore {
 		return row ? this.mapThreadRow(row) : undefined;
 	}
 
-	renameThread(threadId: string, title: string): ThreadRecord | undefined {
+	renameThread(threadId: string, title: string, reason?: string): ThreadRecord | undefined {
 		return this.runInTransaction(() => {
 			this.db
 				.prepare("UPDATE threads SET title=?, updated_at=? WHERE thread_id=?")
 				.run(title, new Date().toISOString(), threadId);
-			return this.getThread(threadId);
+			const thread = this.getThread(threadId);
+			if (thread) this.auditThread(thread, "rename", { reason });
+			return thread;
 		});
 	}
-
-	listThreads(workspaceId?: string, limit = -1): ThreadRecord[] {
-		const rows = workspaceId
-			? (this.db
-					.prepare("SELECT * FROM threads WHERE workspace_id = ? ORDER BY updated_at DESC, thread_id LIMIT ?")
-					.all(workspaceId, limit) as unknown as Array<Record<string, unknown>>)
-			: (this.db
-					.prepare("SELECT * FROM threads ORDER BY updated_at DESC, thread_id LIMIT ?")
-					.all(limit) as unknown as Array<Record<string, unknown>>);
-		return rows.map((r) => this.mapThreadRow(r));
+	listThreads(workspaceId?: string, limit = -1, options: { includeArchived?: boolean } = {}): ThreadRecord[] {
+		const rows = this.db
+			.prepare(
+				"SELECT * FROM threads WHERE (? IS NULL OR workspace_id=?) AND (? OR archived_at IS NULL) ORDER BY updated_at DESC,thread_id LIMIT ?",
+			)
+			.all(workspaceId ?? null, workspaceId ?? null, Number(options.includeArchived ?? false), limit);
+		return rows.map((row) => this.mapThreadRow(row));
+	}
+	auditThread(
+		t: Pick<ThreadRecord, "threadId" | "workspaceId" | "title">,
+		action: string,
+		meta: { reason?: string; decisionId?: string | null; chosenOptionId?: string | null } = {},
+	) {
+		this.db
+			.prepare(
+				"INSERT INTO thread_audit_log(thread_id,workspace_id,action,title_snapshot,reason,decision_id,chosen_option_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
+			)
+			.run(
+				t.threadId,
+				t.workspaceId,
+				action,
+				t.title,
+				meta.reason ?? null,
+				meta.decisionId ?? null,
+				meta.chosenOptionId ?? null,
+				new Date().toISOString(),
+			);
+	}
+	listThreadAudit(workspaceId?: string, limit = 100) {
+		return this.db
+			.prepare(
+				"SELECT id,thread_id AS threadId,workspace_id AS workspaceId,title_snapshot AS titleSnapshot,action,reason,decision_id AS decisionId,chosen_option_id AS chosenOptionId,created_at AS createdAt FROM thread_audit_log WHERE (? IS NULL OR workspace_id=?) ORDER BY id DESC LIMIT ?",
+			)
+			.all(workspaceId ?? null, workspaceId ?? null, Math.min(500, Math.max(1, limit)));
+	}
+	archiveThread(id: string, archive: boolean, reason?: string) {
+		return this.runInTransaction(() => {
+			const t = this.getThread(id);
+			if (!t) return undefined;
+			const now = new Date().toISOString();
+			this.db
+				.prepare("UPDATE threads SET archived_at=?,updated_at=? WHERE thread_id=?")
+				.run(archive ? now : null, now, id);
+			this.auditThread(t, archive ? "archive" : "unarchive", { reason });
+			return this.getThread(id);
+		});
+	}
+	purgeExpiredTrash(
+		cleanup: (
+			id: string,
+			backup: string,
+			workspaceId: string,
+			workingDir: string,
+			mode: string,
+			branch: string | undefined,
+		) => void,
+	) {
+		this.runInTransaction(() => {
+			const now = new Date().toISOString();
+			const rows = this.db
+				.prepare(
+					"SELECT thread_id,session_file,workspace_id,json_extract(snapshot_json,'$.threads[0].working_dir') AS working_dir,json_extract(snapshot_json,'$.threads[0].sandbox_mode') AS mode,json_extract(snapshot_json,'$.threads[0].worktree_branch') AS branch FROM thread_trash WHERE recoverable_until<=?",
+				)
+				.all(now);
+			for (const row of rows) {
+				if (this.getThread(String(row.thread_id))) continue;
+				cleanup(
+					String(row.thread_id),
+					String(row.session_file),
+					String(row.workspace_id),
+					String(row.working_dir),
+					String(row.mode),
+					row.branch ? String(row.branch) : undefined,
+				);
+				this.db.prepare("DELETE FROM thread_trash WHERE thread_id=?").run(row.thread_id);
+			}
+		});
+	}
+	listTrash(workspaceId?: string) {
+		return this.db
+			.prepare(
+				"SELECT thread_id AS threadId,workspace_id AS workspaceId,title,title AS titleSnapshot,deleted_at AS deletedAt,recoverable_until AS recoverableUntil FROM thread_trash WHERE recoverable_until>? AND (? IS NULL OR workspace_id=?) ORDER BY deleted_at DESC",
+			)
+			.all(new Date().toISOString(), workspaceId ?? null, workspaceId ?? null);
+	}
+	saveThreadTrash(
+		thread: ThreadRecord,
+		until: string,
+		meta: { reason?: string; decisionId?: string | null; chosenOptionId?: string | null },
+		backupPath: string,
+	) {
+		const snapshot: Record<string, unknown> = {};
+		for (const [table, col] of trashTables)
+			snapshot[table] = this.db.prepare(`SELECT * FROM ${table} WHERE ${col}=?`).all(thread.threadId);
+		this.db
+			.prepare("INSERT INTO thread_trash VALUES(?,?,?,?,?,?,?)")
+			.run(
+				thread.threadId,
+				thread.workspaceId,
+				thread.title,
+				new Date().toISOString(),
+				until,
+				backupPath,
+				JSON.stringify(snapshot),
+			);
+		this.auditThread(thread, "delete", meta);
+	}
+	restoreThread(id: string, restoreFiles: (backup: string, thread: ThreadRecord) => void, reason?: string) {
+		return this.runInTransaction(() => {
+			const row = this.db
+				.prepare("SELECT snapshot_json,session_file FROM thread_trash WHERE thread_id=? AND recoverable_until>?")
+				.get(id, new Date().toISOString());
+			if (!row) return undefined;
+			const snapshot = JSON.parse(String(row.snapshot_json)) as Record<
+				string,
+				Record<string, string | number | null>[]
+			>;
+			for (const [table] of trashTables)
+				for (const record of snapshot[table] ?? []) {
+					if (table === "threads")
+						Object.assign(record, {
+							owner_id: null,
+							owner_pid: null,
+							run_phase: "idle",
+							status: "idle",
+							archived_at: null,
+							updated_at: new Date().toISOString(),
+						});
+					const columns = Object.keys(record);
+					this.db
+						.prepare(
+							`INSERT INTO ${table} (${columns.map((c) => '"' + c.replaceAll('"', '""') + '"').join(",")}) VALUES(${columns.map(() => "?").join(",")})`,
+						)
+						.run(...Object.values(record));
+				}
+			const thread = this.getThread(id)!;
+			restoreFiles(String(row.session_file), thread);
+			this.auditThread(thread, "restore", { reason });
+			this.db.prepare("DELETE FROM thread_trash WHERE thread_id=?").run(id);
+			return thread;
+		});
 	}
 
 	deleteThread(threadId: string): boolean {
@@ -6872,7 +7031,12 @@ export class SqliteStore {
 			.prepare("SELECT files_json FROM turn_checkpoints WHERE state IN ('active', 'completed', 'pending_conflict')")
 			.all() as Array<{ files_json: string }>;
 		const shas = new Set<string>();
-		for (const row of rows) {
+		const held = this.db
+			.prepare(
+				"SELECT json_extract(j.value,'$.files_json') AS files_json FROM thread_trash t,json_each(t.snapshot_json,'$.turn_checkpoints') j WHERE t.recoverable_until>?",
+			)
+			.all(new Date().toISOString()) as Array<{ files_json: string }>;
+		for (const row of [...rows, ...held]) {
 			try {
 				const files = JSON.parse(row.files_json) as TurnFileMutationRecord[];
 				for (const item of files) {
