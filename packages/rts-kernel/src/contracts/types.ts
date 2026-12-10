@@ -172,6 +172,7 @@ export interface TurnFollowUpSuggestion {
 }
 
 export interface TurnDeliverySummary {
+	browserVerify?: Record<string, unknown>;
 	baselineId?: string;
 	revision?: number;
 	turnArtifacts?: TurnDeliveryFileRecord[];
@@ -1029,12 +1030,23 @@ export type ApprovalShellKind = "powershell" | "bash";
 export type ThreadApprovalActionContext =
 	| {
 			kind: "shell_command";
+			workspaceRoot?: string;
 			workspaceId: string;
 			workingDir: string;
 			permissionLevel: PermissionLevel;
 			sandboxMode: WorkspaceSandboxMode;
 			shellKind: ApprovalShellKind;
 			command: string;
+			ownerId?: string;
+			ownerGeneration?: number;
+	  }
+	| {
+			kind: "session_delete";
+			targetThreadId: string;
+			workspaceId: string;
+			workingDir: string;
+			permissionLevel: PermissionLevel;
+			sandboxMode: WorkspaceSandboxMode;
 			ownerId?: string;
 			ownerGeneration?: number;
 	  }
@@ -1052,7 +1064,7 @@ export type ThreadApprovalActionContext =
 export interface ThreadApprovalCard {
 	decisionId: string;
 	threadId: string;
-	kind: "shell_command" | "apply_confirm" | "patch_delete";
+	kind: "shell_command" | "apply_confirm" | "patch_delete" | "session_delete";
 	title: string;
 	summary: string;
 	command?: string;
@@ -1232,6 +1244,8 @@ export type ThreadEventKind =
 	| "thread.redblue.check"
 	| "thread.redblue.finding"
 	| "thread.redblue.message"
+	| "thread.meta.updated"
+	| "thread.deleted"
 	| "thread.redblue.delta";
 
 export interface ParallelSectorPlanItem {
@@ -1391,7 +1405,7 @@ export interface TurnFileSnapshotMeta {
 }
 
 export interface ControlledMutation {
-	origin: "write" | "edit" | "patch_files" | "sector_merge" | "shell_isolated";
+	origin: "delete_file" | "move_file" | "write" | "edit" | "patch_files" | "sector_merge" | "shell_isolated";
 	beforeHash?: string;
 	afterHash?: string;
 }

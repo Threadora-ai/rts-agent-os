@@ -5,7 +5,7 @@ const path = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const { app, BrowserWindow, dialog, ipcMain, session, shell } = require("electron");
 const { KernelHost } = require("./kernel-host.cjs");
-const { runElectronBrowserProbe, startRuntimeProbeBridge } = require("./runtime-probe.cjs");
+const { isPathInsideDir, runElectronBrowserProbe, startRuntimeProbeBridge } = require("./runtime-probe.cjs");
 const {
 	BUILTIN_DEFAULT_URLS,
 	BUILTIN_ENV_VARS,
@@ -154,7 +154,7 @@ let kernelStartupError = null;
 function themeOverlayColors(theme) {
 	return theme === "light"
 		? { color: "#faf8f5", symbolColor: "#1f1d1a", height: 38 }
-		: { color: "#151412", symbolColor: "#f2efe9", height: 38 };
+		: { color: "#11100f", symbolColor: "#f2efe9", height: 38 };
 }
 
 function assertTrustedIpcSender(event) {
@@ -1197,6 +1197,50 @@ async function resolveConfinedLocalPath(rawPath, threadId, campaignId) {
 			);
 		} catch (err) {
 			return toIpcError(err);
+		}
+	});
+
+	ipcMain.handle("rts:read-evidence-image", async (event, rawPath) => {
+		assertTrustedIpcSender(event);
+		if (typeof rawPath !== "string" || !rawPath.trim()) {
+			return { ok: false, error: "Invalid image path" };
+		}
+		try {
+			const baseEvidenceDir = path.join(path.resolve(dataDir), "runtime-evidence");
+			if (!fs.existsSync(baseEvidenceDir)) {
+				return { ok: false, error: "Runtime evidence directory not found" };
+			}
+			const realEvidenceRoot = fs.realpathSync(baseEvidenceDir);
+			const realTarget = fs.realpathSync(path.resolve(rawPath.trim()));
+			if (!isPathInsideDir(realTarget, realEvidenceRoot)) {
+				return { ok: false, error: "Access denied outside runtime-evidence directory" };
+			}
+			const stat = fs.statSync(realTarget);
+			if (!stat.isFile() || stat.size <= 0 || stat.size > 8 * 1024 * 1024) {
+				return { ok: false, error: "Evidence image missing or exceeds 8 MB limit" };
+			}
+			const buf = fs.readFileSync(realTarget);
+			let mimeType = "";
+			if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+				mimeType = "image/png";
+			} else if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+				mimeType = "image/jpeg";
+			} else if (
+				buf.length >= 12 &&
+				buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+				buf.subarray(8, 12).toString("ascii") === "WEBP"
+			) {
+				mimeType = "image/webp";
+			} else {
+				return { ok: false, error: "Unsupported evidence image format" };
+			}
+			return {
+				ok: true,
+				mimeType,
+				dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
+			};
+		} catch (err) {
+			return { ok: false, error: err instanceof Error ? err.message : String(err) };
 		}
 	});
 

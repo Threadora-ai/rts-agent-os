@@ -85,6 +85,11 @@ export function extractTurnToolFallbackFiles(
 		if (tc.status !== "completed" || tc.isError) continue;
 		if (tc.toolName === "write" || tc.toolName === "edit") {
 			upsert(tc.args?.path, "modified");
+		} else if (tc.toolName === "delete_file") {
+			upsert(tc.args?.path, "deleted");
+		} else if (tc.toolName === "move_file") {
+			upsert(tc.args?.fromPath, "deleted");
+			upsert(tc.args?.toPath, "modified");
 		} else if (tc.toolName === "patch_files" && Array.isArray(tc.args?.operations)) {
 			for (const op of tc.args.operations) {
 				if (!op || typeof op !== "object") continue;

@@ -15,9 +15,12 @@ import type {
 	VerificationFinding,
 } from "../types.ts";
 import { buildAvailableModelCatalog } from "../utils/model-resolver.ts";
+import { extractRuntimeVisualEvidence } from "../utils/runtime-evidence.ts";
 import { handleSpotlightMove } from "../utils/spotlight.ts";
 import { CheckIcon, ChevronIcon, RtsRedCatMark, SparklesIcon, TerminalIcon, XIcon } from "./Icons.tsx";
+import { RuntimeEvidenceGallery } from "./RuntimeEvidenceGallery.tsx";
 import { SmoothCollapse } from "./SmoothCollapse.tsx";
+import { BreathOrbLoader, InkSwitch } from "./ui-moments/index.ts";
 
 const RED_QUICK_AUDIT_CHIPS = [
 	"检查是否存在原地踏步/物理失真",
@@ -558,6 +561,11 @@ export function RedReviewPane({
 		[checkRunsOrdered, expandedCheckId],
 	);
 
+	const runtimeVisualEvidence = useMemo(
+		() => extractRuntimeVisualEvidence(state.checkRuns),
+		[state.checkRuns],
+	);
+
 	const recentMessages = useMemo(() => state.messages.slice(-40), [state.messages]);
 
 	const isEmptyWaiting =
@@ -637,16 +645,16 @@ export function RedReviewPane({
 						</select>
 					)}
 					{onToggleAutoConverge && (
-						<button
-							type="button"
-							className={`session-toggle-pill red-auto-converge-btn ${autoConverge ? "is-on" : ""}`}
-							data-testid="redblue-auto-converge-toggle"
-							aria-pressed={autoConverge}
-							onClick={() => onToggleAutoConverge(!autoConverge)}
+						<InkSwitch
+							checked={Boolean(autoConverge)}
+							onToggle={() => onToggleAutoConverge(!autoConverge)}
+							label="自动收敛"
+							activeLabel="自动收敛 · 开"
+							testId="redblue-auto-converge-toggle"
+							className="red-auto-converge-btn"
+							tone="red"
 							title="开启后若红方揪出 P0/P1 阻塞缺陷，最多自动驱动蓝方修复并复检 2 轮"
-						>
-							<span>{autoConverge ? "自动收敛 · 开" : "自动收敛"}</span>
-						</button>
+						/>
 					)}
 
 					{isRunning ? (
@@ -776,7 +784,7 @@ export function RedReviewPane({
 					<div className="red-live-stream-card" data-testid="redblue-live-stream" role="status">
 						<div className="red-live-stream-head">
 							<RtsRedCatMark size={17} active className="red-live-cat-icon" />
-							<span className="red-live-dot" aria-hidden="true" />
+							<BreathOrbLoader variant="signal" tone="red" size={14} />
 							<span className="red-live-label">红方实时把关中</span>
 							{liveStream.activeTool && <span className="red-live-tool">{liveStream.activeTool}</span>}
 						</div>
@@ -919,6 +927,8 @@ export function RedReviewPane({
 						</SmoothCollapse>
 					</div>
 				)}
+
+				{runtimeVisualEvidence && <RuntimeEvidenceGallery evidence={runtimeVisualEvidence} compact />}
 
 				{(blockingFindings.length > 0 || advisoryFindings.length > 0) && (
 					<div className="red-filter-pills" role="group" aria-label="按类别筛选红方反馈">

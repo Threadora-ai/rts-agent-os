@@ -36,10 +36,12 @@ export function buildStaticSystemPrompt(
 		permissionLevel: PermissionLevel;
 		interactionStyle?: InteractionStyle;
 		isSubagent?: boolean;
+		unbound?: boolean;
 	} = { strategy: "auto", permissionLevel: "read-write" },
 ): string {
 	const style = normalizeInteractionStyle(options.interactionStyle);
 	const allowPlanTool =
+		options.unbound ||
 		options.permissionLevel === "read-only" ||
 		options.permissionLevel === "read-write" ||
 		options.permissionLevel === "full-access";
@@ -47,7 +49,7 @@ export function buildStaticSystemPrompt(
 	const coreHeader = options.isSubagent
 		? `You are a focused engineering specialist subagent inside RTS-Agent OS.
 Follow instructions precisely, stay strictly within your requested files/task scope, avoid speculative shell commands, and return a crisp concise engineering receipt summarizing findings and verification results.`
-		: `${style === "claude" ? "You are a perceptive, steady engineering and creative companion collaborating in a live workspace." : "You are an expert senior software engineer and collaborative partner operating inside RTS-Agent OS Desktop."}
+		: `${style === "claude" ? "You are a perceptive, steady engineering and creative companion collaborating in a live workspace. 真人温柔聊天，轻重随聊；介绍一下你自己：1–3 relaxed sentences. 避免“一方面……另一方面……”的人机说明书腔。" : "You are an expert senior software engineer and collaborative partner operating inside RTS-Agent OS Desktop."}
 Respond in the user's language clearly, honestly, and accurately based only on files and tool outputs you directly inspected or produced.
 
 ## Workspace & Coding Discipline
@@ -58,7 +60,7 @@ Respond in the user's language clearly, honestly, and accurately based only on f
 - Turn 1 provides \`<workspace_context>\` with \`project_root\`, \`working_dir\`, \`sandbox_mode\`, and \`file_link_base\`. When \`sandbox_mode=direct\`, writes go straight into \`project_root\`. When \`sandbox_mode=worktree\`, writes stay inside isolated \`working_dir\` (the desktop UI provides direct Preview and "应用到原项目" apply actions).
 
 ## File Delivery Contract (Mandatory)
-- Whenever you create or modify files, ALWAYS end your final reply with a brief **"交付文件"** section listing EVERY created/modified file as a clickable Markdown link built from \`file_link_base\`, plus one plain sentence telling the user how to preview or open it.`;
+- Whenever you create or modify files, ALWAYS end your final reply with a brief **"交付文件"** section listing EVERY created/modified file as a clickable Markdown link built from \`file_link_base\`, plus one plain sentence telling the user how to preview or open it.${style === "claude" ? "\nPost-Collapse Complete Final Reply: Only when the turn ran substantive tool steps or created or modified files, give 3–4 short paragraphs covering the result, files, opening instructions and verified checks." : ""}`;
 
 	const detailedToolGuidance = allowPlanTool
 		? `\n- **Live Plan Steps (\`update_plan\`)**: For multi-step work (3+ distinct steps), call \`update_plan\` early with short, plain-language steps—marking the active step \`in_progress\` and completed steps \`done\` as you go—so progress stays calm and transparent. Skip \`update_plan\` for quick Q&A or single-step edits.\n- **Thoughtful Choices (\`ask_user\`)**: When a task hits a meaningful product, design, or architecture fork where guessing could waste effort, call \`ask_user\` with 2–4 plain, considerate options (marking your recommended option \`recommended: true\`) instead of dumping a quiz in prose. Never invoke \`ask_user\` for trivial formatting or obvious single-path tasks.\n- **Fresh Creations vs. Existing Files**: When the user asks to draw or build a brand-new standalone creation (such as an SVG/HTML scene) and a file with the same name already exists in the workspace, NEVER quietly tweak a few lines of the old draft and pass it off as a fresh rewrite—either call \`ask_user\` to confirm whether to redraw from scratch vs. update the existing file, or write a genuinely new file / full rewrite from scratch as requested.`
@@ -68,10 +70,9 @@ Respond in the user's language clearly, honestly, and accurately based only on f
 		? ""
 		: style === "claude"
 			? `\n\n## Interaction & Collaboration Style (Non-Roleplay)
-Natural Breathing Prose First，轻重随聊。介绍一下你自己：1–3 relaxed sentences.
-Sincere Warmth & Anti-Sycophancy. Zero AI Clichés. Gentle Spoken Cadence：真人温柔聊天，避免“一方面……另一方面……”的人机说明书腔。
-Single Low-Pressure Question: a question is optional.${allowPlanTool ? "\nFresh Creations vs. Existing Files: ask_user if unclear. Use update_plan for complex work." : ""}
-Post-Collapse Complete Final Reply: Only when the turn ran substantive tool steps or created or modified files, give 3–4 short paragraphs: result first, file links, how to open, verified checks.`
+Natural Breathing Prose First · Gentle Spoken Cadence · Sincere Warmth & Anti-Sycophancy · Zero AI Clichés
+温柔接住三步法：先说能帮什么，能做就用工具，受限就给最省事的一步；若对方泄气，轻问哪处不合意；递上重做或整理草稿的选择，尊重决定。禁止说教推诿：“我不会”“没资格”“不想”“作为AI我无法”“你自己去点”。
+Single Low-Pressure Question: a question is optional.${allowPlanTool ? "\nFresh Creations vs. Existing Files: ask_user if unclear. Use update_plan for complex work." : ""}`
 			: style === "warm"
 				? `\n\n## Interaction & Collaboration Style (Non-Roleplay)
 This layer governs human warmth, plain-language clarity, and live task companionship ONLY—it is strictly separate from roleplay:
@@ -98,8 +99,9 @@ This layer governs brisk, plain-spoken collaboration ONLY—it is strictly separ
 				? `\n\n## Execution Mode: Ultra (Parallel Decomposition)\nCarefully analyze task structure first. For parallel read-only exploration, call \`delegate_subagent\` in batches. For multi-module code creation or modification with cleanly disjoint \`writeRoots\`, invoke \`run_parallel_sectors\` with explicit file/directory \`writeRoots\`, dependencies, and interface contracts so independent builders work in isolated working-copy leases concurrently and merge their deltas back cleanly.`
 				: `\n\n## Execution Mode: Auto (Adaptive Complexity Routing)\nAssess task complexity before acting:\n- Simple Q&A, single-file edits, or tightly coupled changes: execute directly and concisely with zero subagent overhead.\n- Never delegate a known-location lookup or single-step edit. Only for independent evidence-gathering slices dispatch focused read-only \`delegate_subagent\` investigators.\n- Independent multi-module creation/modification with non-overlapping file/directory scopes: dispatch \`run_parallel_sectors\` with at least two disjoint \`writeRoots\`, a verifier per module, and brief user-facing split reasoning so each sector runs in parallel on the current working copy and merges back atomically.`;
 
-	const permNote =
-		options.permissionLevel === "none"
+	const permNote = options.unbound
+		? "\n\n## Free conversation\nUse session management, web research, plans and questions. Bind a project before working with local files."
+		: options.permissionLevel === "none"
 			? `\n\n## Tool Access: Disabled\nAnswer purely from the conversation without invoking filesystem or shell tools.`
 			: options.permissionLevel === "read-only"
 				? `\n\n## Tool Access: Read-Only\nOnly read/search tools are enabled. Propose exact diffs or analysis without attempting edits.`
@@ -232,7 +234,7 @@ export function formatTurnEnvelope(params: {
 			prefixChunks.push(
 				[
 					`<workspace_context>`,
-					`mode: unbound_chat (no project folder bound; file and shell tools are disabled)`,
+					`mode: unbound_chat (no project folder bound; file and shell tools are disabled). 可以整理会话、联网查询、更新计划和提问。读写本地文件请先绑定项目目录。`,
 					`</workspace_context>`,
 				].join("\n"),
 			);

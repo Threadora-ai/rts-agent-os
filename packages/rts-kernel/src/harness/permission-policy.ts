@@ -22,6 +22,9 @@ const DIAGNOSTIC_LINE_PATTERN =
 
 const SHELL_TOOL = process.platform === "win32" ? "powershell" : "bash";
 
+const managementTools = ["list_threads", "rename_thread", "delete_thread"];
+export const unboundTools = [...managementTools, "web_search", "web_fetch", "ask_user", "update_plan"].sort();
+
 export function getPermissionTools(level: PermissionLevel, includeSubagentTool?: boolean): string[] {
 	let base: string[];
 	switch (level) {
@@ -31,7 +34,17 @@ export function getPermissionTools(level: PermissionLevel, includeSubagentTool?:
 			base = ["find", "grep", "ls", "read"];
 			// Non-interactive investigators retain their existing narrow tool contract.
 			if (includeSubagentTool !== false) base.push("read_batch");
-			if (includeSubagentTool) base.push("delegate_subagent", "update_plan", "ask_user");
+			if (includeSubagentTool)
+				base.push(
+					...managementTools,
+					"web_search",
+					"web_fetch",
+					"code_outline",
+					"find_symbol",
+					"delegate_subagent",
+					"update_plan",
+					"ask_user",
+				);
 			return [...base].sort();
 		case "write-only":
 			return ["write"];
@@ -50,7 +63,23 @@ export function getPermissionTools(level: PermissionLevel, includeSubagentTool?:
 				"write",
 			];
 			if (includeSubagentTool) {
-				base.push("delegate_subagent", "run_parallel_sectors", "update_plan", "ask_user");
+				base.push(
+					...managementTools,
+					"delete_file",
+					"move_file",
+					"web_search",
+					"web_fetch",
+					"code_outline",
+					"find_symbol",
+					"browser_verify",
+					"bg_start",
+					"bg_output",
+					"bg_stop",
+					"delegate_subagent",
+					"run_parallel_sectors",
+					"update_plan",
+					"ask_user",
+				);
 			}
 			return [...base].sort();
 	}
@@ -247,13 +276,20 @@ export function truncateToolOutputText(
 }
 
 export interface HarnessExtensionOptions {
+	unbound?: boolean;
 	workingDir: string;
 	mountRootPath?: string;
+	resolveShellCwd?: (path?: string) => string;
 	approvedSkillFiles?: readonly string[];
 	permissionLevel: PermissionLevel;
 	systemPrompt: string;
 	protectedDirs?: readonly string[];
-	onShellApprovalRequired?: (command: string, reason: string, shellKind: ApprovalShellKind) => Promise<boolean>;
+	onShellApprovalRequired?: (
+		command: string,
+		reason: string,
+		shellKind: ApprovalShellKind,
+		cwd?: string,
+	) => Promise<boolean>;
 	onPatchDeleteApprovalRequired?: (paths: string[], operationsSummary: string, toolCallId: string) => Promise<boolean>;
 	onBeforeMediatedFileWrite?: (info: {
 		toolName: "write" | "edit";
@@ -366,10 +402,21 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 				"toolCallId" in event && typeof event.toolCallId === "string"
 					? event.toolCallId
 					: `${event.toolName}_${Date.now()}`;
+			if (options.unbound)
+				return unboundTools.includes(event.toolName)
+					? undefined
+					: { block: true, reason: "Bind a workspace before using this tool" };
 			if (perm === "none") {
 				return { block: true, reason: `Permission level "none" blocks all tools (${event.toolName}).` };
 			}
 
+			if (managementTools.includes(event.toolName))
+				return perm === "write-only" ? { block: true, reason: "Session tools unavailable" } : undefined;
+			if (event.toolName === "delete_file" || event.toolName === "move_file") {
+				if (perm !== "read-write" && perm !== "full-access")
+					return { block: true, reason: "File management requires write permission" };
+				return undefined; // The executor validates both paths and any deletion approval under the writer lock.
+			}
 			if (MCP_HELPER_TOOLS.has(event.toolName) || event.toolName.startsWith("mcp__")) {
 				if (perm !== "read-write" && perm !== "full-access") {
 					return {
@@ -387,6 +434,14 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 				return undefined;
 			}
 
+			if (["web_search", "web_fetch", "code_outline", "find_symbol"].includes(event.toolName)) {
+				return perm === "write-only" ? { block: true, reason: "This tool requires read permission" } : undefined;
+			}
+			if (["bg_output", "bg_stop", "browser_verify"].includes(event.toolName)) {
+				return perm === "read-write" || perm === "full-access"
+					? undefined
+					: { block: true, reason: "Interactive write permission required" };
+			}
 			if (event.toolName === "run_diagnostics" || event.toolName === "read_batch") {
 				if (perm === "write-only" || (perm === "read-only" && event.toolName === "run_diagnostics"))
 					return { block: true, reason: `Permission level ${perm} forbids ${event.toolName}` };
@@ -464,12 +519,22 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 				return undefined;
 			}
 
-			if (SHELL_TOOLS.has(event.toolName)) {
+			if (SHELL_TOOLS.has(event.toolName) || event.toolName === "bg_start") {
 				if (perm === "read-only" || perm === "write-only") {
 					return { block: true, reason: `Permission level "${perm}" forbids shell execution.` };
 				}
 				const cmd = String((event.input as { command?: string }).command ?? "");
-				const shellKind: ApprovalShellKind = event.toolName === "powershell" ? "powershell" : "bash";
+				let cwd: string;
+				try {
+					cwd =
+						options.resolveShellCwd?.(
+							event.toolName === "bg_start" ? (event.input as { cwd?: string }).cwd : undefined,
+						) ?? options.workingDir;
+				} catch (err) {
+					return { block: true, reason: String(err) };
+				}
+				const shellKind: ApprovalShellKind =
+					(event.toolName === "bg_start" ? SHELL_TOOL : event.toolName) === "powershell" ? "powershell" : "bash";
 				const markShellOpaqueIfNeeded = async (): Promise<void> => {
 					if (!isStrictReadOnlyShellCommand(cmd)) {
 						await options.onBeforeOpaqueTool?.({
@@ -482,7 +547,7 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 				};
 				if (perm === "full-access") {
 					const allowedRoots = [options.workingDir, ...(options.mountRootPath ? [options.mountRootPath] : [])];
-					const classification = classifyShellCommand(cmd, options.workingDir, { allowedRoots });
+					const classification = classifyShellCommand(cmd, cwd, { allowedRoots });
 					if (classification.decision === "hard_block") {
 						if (classification.category === "external_path") {
 							const externalRefs = extractExternalDriveReferences(cmd, allowedRoots);
@@ -493,7 +558,7 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 							}
 							const reason = `external data path access (${externalRefs[0] ?? classification.reason})`;
 							if (options.onShellApprovalRequired) {
-								const approved = await options.onShellApprovalRequired(cmd, reason, shellKind);
+								const approved = await options.onShellApprovalRequired(cmd, reason, shellKind, cwd);
 								if (!approved) {
 									return { block: true, reason: `User denied shell command (${reason}).` };
 								}
@@ -502,26 +567,26 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 							}
 							return {
 								block: true,
-								reason: checkCommandBoundary(cmd, options.workingDir) ?? classification.reason,
+								reason: checkCommandBoundary(cmd, cwd) ?? classification.reason,
 							};
 						}
 						return {
 							block: true,
-							reason: checkCommandBoundary(cmd, options.workingDir) ?? classification.reason,
+							reason: checkCommandBoundary(cmd, cwd) ?? classification.reason,
 						};
 					}
 					await markShellOpaqueIfNeeded();
 					return undefined;
 				}
 
-				const policy = evaluateReadWriteShellPolicy(cmd, options.workingDir);
+				const policy = evaluateReadWriteShellPolicy(cmd, cwd);
 				if (policy.decision === "hard_block") {
 					return { block: true, reason: policy.reason ?? "Blocked shell command" };
 				}
 				if (policy.decision === "require_approval") {
 					if (options.onShellApprovalRequired) {
 						const reason = policy.reason ?? "requires user approval";
-						const approved = await options.onShellApprovalRequired(cmd, reason, shellKind);
+						const approved = await options.onShellApprovalRequired(cmd, reason, shellKind, cwd);
 						if (!approved) {
 							return { block: true, reason: `User denied shell command (${reason}).` };
 						}
@@ -554,7 +619,7 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 					}
 					try {
 						const relPath = resolveCandidateToRelativeScope(options.workingDir, op.path);
-						if (relPath === ".") {
+						if (relPath === "." || /(?:^|\/)\.git(?:\/|$)/i.test(relPath)) {
 							return { block: true, reason: "patch_files cannot target workspace root '.'" };
 						}
 						const targetAbs = assertNoSymlinkEscape(options.workingDir, relPath, { checkHardLinks: true });
@@ -571,7 +636,7 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 						return { block: true, reason: error instanceof Error ? error.message : String(error) };
 					}
 				}
-				if (deletePaths.length > 0) {
+				if (deletePaths.length > 0 && perm !== "full-access") {
 					if (!options.onPatchDeleteApprovalRequired) {
 						return { block: true, reason: "Delete operations in patch_files require explicit user consent." };
 					}
@@ -612,7 +677,7 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 					isError: Boolean(event.isError),
 				});
 			}
-			if (event.toolName === "read_batch") return undefined; // Each numbered slice shares one byte budget.
+			if (event.toolName === "read_batch" || event.toolName === "browser_verify") return undefined; // Each numbered slice shares one byte budget.
 			if (!Array.isArray(event.content) || event.content.length === 0) return undefined;
 			let changed = false;
 			const nextContent = event.content.map((part) => {

@@ -22,6 +22,7 @@ import {
 import { isDirectOpenAllowed } from "../utils/format.ts";
 import { CodeIcon, DiffIcon, ExternalIcon, EyeIcon, FolderIcon, TerminalIcon, XIcon } from "./Icons.tsx";
 import { highlightCodeNodes } from "./MarkdownView.tsx";
+import { HoldConfirmButton, LeafTabs } from "./ui-moments/index.ts";
 
 export type WorkbenchTab = "diff" | "files" | "preview" | "terminal";
 
@@ -153,7 +154,6 @@ export function Workbench({
 	const [fileContent, setFileContent] = useState<string>("");
 	const [fileLoading, setFileLoading] = useState(false);
 	const [fileFilter, setFileFilter] = useState("");
-	const [confirmDiscard, setConfirmDiscard] = useState(false);
 	const [busyAction, setBusyAction] = useState(false);
 	const highlightedLineRef = useRef<HTMLDivElement | null>(null);
 	const highlightedCheckRef = useRef<HTMLDivElement | null>(null);
@@ -349,57 +349,42 @@ export function Workbench({
 	return (
 		<aside className="workbench">
 			<div className="wb-tabs">
-				<button
-					type="button"
-					className={`wb-tab ${activeTab === "diff" ? "is-active" : ""}`}
-					onClick={() => onSelectTab("diff")}
-				>
-					<DiffIcon size={14} />
-					<span>变更 Diff</span>
-					{diff.length > 0 && <span className="wb-count">{diff.length}</span>}
-				</button>
-				<button
-					type="button"
-					className={`wb-tab ${activeTab === "files" ? "is-active" : ""}`}
-					onClick={() => {
-						onSelectTab("files");
-						void onRefreshFiles();
+				<LeafTabs<WorkbenchTab>
+					variant="bar"
+					ariaLabel="工作台标签页"
+					activeId={activeTab}
+					onSelect={(tab) => {
+						onSelectTab(tab);
+						if (tab === "files" || tab === "preview") {
+							void onRefreshFiles();
+						}
 					}}
-				>
-					<CodeIcon size={14} />
-					<span>文件代码</span>
-				</button>
-				<button
-					type="button"
-					className={`wb-tab ${activeTab === "preview" ? "is-active" : ""}`}
-					onClick={() => {
-						onSelectTab("preview");
-						void onRefreshFiles();
-					}}
-				>
-					<EyeIcon size={14} />
-					<span>预览</span>
-				</button>
-				<button
-					type="button"
-					className={`wb-tab ${activeTab === "terminal" ? "is-active" : ""}`}
-					onClick={() => onSelectTab("terminal")}
-				>
-					<TerminalIcon size={14} />
-					<span>终端与检查</span>
-				</button>
-				{onCloseDrawer && (
-					<button
-						type="button"
-						className="btn-link wb-drawer-close"
-						data-testid="workbench-drawer-close"
-						onClick={onCloseDrawer}
-						title="按 Esc 关闭抽屉"
-					>
-						<XIcon size={13} />
-						<span>收起</span>
-					</button>
-				)}
+					items={[
+						{
+							id: "diff",
+							label: "变更 Diff",
+							icon: <DiffIcon size={14} />,
+							count: diff.length > 0 ? diff.length : undefined,
+						},
+						{ id: "files", label: "文件代码", icon: <CodeIcon size={14} /> },
+						{ id: "preview", label: "预览", icon: <EyeIcon size={14} /> },
+						{ id: "terminal", label: "终端与检查", icon: <TerminalIcon size={14} /> },
+					]}
+					trailing={
+						onCloseDrawer ? (
+							<button
+								type="button"
+								className="btn-link wb-drawer-close"
+								data-testid="workbench-drawer-close"
+								onClick={onCloseDrawer}
+								title="按 Esc 关闭抽屉"
+							>
+								<XIcon size={13} />
+								<span>收起</span>
+							</button>
+						) : undefined
+					}
+				/>
 			</div>
 
 			{activeTab === "diff" && (
@@ -416,38 +401,17 @@ export function Workbench({
 						<div className="wb-diff-actions">
 							{thread.sandboxMode === "worktree" && (
 								<>
-									{confirmDiscard ? (
-										<>
-											<button
-												type="button"
-												className="btn-danger btn-sm"
-												disabled={busyAction || isBusyThread}
-												onClick={() => {
-													setBusyAction(true);
-													setConfirmDiscard(false);
-													void onDiscardDiff().finally(() => setBusyAction(false));
-												}}
-											>
-												确定撤销
-											</button>
-											<button
-												type="button"
-												className="btn-secondary btn-sm"
-												onClick={() => setConfirmDiscard(false)}
-											>
-												取消
-											</button>
-										</>
-									) : (
-										<button
-											type="button"
-											className="btn-danger-ghost btn-sm"
-											disabled={diff.length === 0 || busyAction || isBusyThread}
-											onClick={() => setConfirmDiscard(true)}
-										>
-											撤销修改
-										</button>
-									)}
+									<HoldConfirmButton
+										label="按住放弃副本"
+										holdingLabel="继续按住确认…"
+										doneLabel="已撤销"
+										disabled={diff.length === 0 || busyAction || isBusyThread}
+										title="按住不放 0.65 秒即可安全清空隔离副本改动，防止误触"
+										onConfirm={() => {
+											setBusyAction(true);
+											void onDiscardDiff().finally(() => setBusyAction(false));
+										}}
+									/>
 									<button
 										type="button"
 										className="btn-primary btn-sm"
@@ -525,27 +489,18 @@ export function Workbench({
 			{activeTab === "files" && (
 				<div className="wb-body wb-files-layout">
 					<div className="wb-file-sidebar">
-						<div className="wb-scope-pills" role="tablist" aria-label="文件视图范围">
-							{(
-								[
-									{ id: "turn" as const, label: "本轮", count: partitionedFiles.counts.turn },
-									{ id: "session" as const, label: "本会话", count: partitionedFiles.counts.session },
-									{ id: "project" as const, label: "项目文件", count: partitionedFiles.counts.project },
-								]
-							).map((tab) => (
-								<button
-									key={tab.id}
-									type="button"
-									role="tab"
-									aria-selected={fileScope === tab.id}
-									className={`wb-scope-pill ${fileScope === tab.id ? "is-active" : ""}`}
-									onClick={() => setFileScope(tab.id)}
-								>
-									<span>{tab.label}</span>
-									<span className="wb-scope-count">{tab.count}</span>
-								</button>
-							))}
-						</div>
+						<LeafTabs<ThreadArtifactScope>
+							variant="pills"
+							ariaLabel="文件视图范围"
+							activeId={fileScope}
+							onSelect={(scope) => setFileScope(scope)}
+							className="wb-scope-leaf-wrap"
+							items={[
+								{ id: "turn", label: "本轮", count: partitionedFiles.counts.turn },
+								{ id: "session", label: "本会话", count: partitionedFiles.counts.session },
+								{ id: "project", label: "项目文件", count: partitionedFiles.counts.project },
+							]}
+						/>
 						<div className="wb-file-filter">
 							<input
 								placeholder="筛选路径…"

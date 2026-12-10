@@ -3,8 +3,9 @@ import { Marked, type Token, type Tokens } from "marked";
 import markedCjkFriendly from "marked-cjk-friendly";
 import { Fragment, type ReactNode, useMemo, useState } from "react";
 import { desktopApi } from "../api.ts";
-import { CheckIcon, ChevronIcon, CopyIcon, FolderIcon } from "./Icons.tsx";
+import { ChevronIcon, FolderIcon } from "./Icons.tsx";
 import { SmoothCollapse } from "./SmoothCollapse.tsx";
+import { CopyMorphButton } from "./ui-moments/index.ts";
 
 const lowlight = createLowlight(common);
 const markdownParser = new Marked({ gfm: true, breaks: true }).use(markedCjkFriendly());
@@ -58,17 +59,9 @@ export function highlightCodeNodes(code: string, lang?: string): ReactNode {
 }
 
 function CodeBlock({ code, lang }: { code: string; lang?: string }) {
-	const [copied, setCopied] = useState(false);
 	const [collapsed, setCollapsed] = useState(false);
 	const highlighted = useMemo(() => highlightCodeNodes(code, lang), [code, lang]);
 	const lineCount = useMemo(() => (code ? code.split(/\r?\n/).length : 0), [code]);
-
-	const handleCopy = () => {
-		void navigator.clipboard?.writeText(code).then(() => {
-			setCopied(true);
-			setTimeout(() => setCopied(false), 1500);
-		});
-	};
 
 	return (
 		<div className={`md-code-block ${collapsed ? "is-collapsed" : ""}`}>
@@ -91,10 +84,12 @@ function CodeBlock({ code, lang }: { code: string; lang?: string }) {
 						</span>
 						<span>{collapsed ? "展开代码" : "收起"}</span>
 					</button>
-					<button type="button" className="icon-btn" onClick={handleCopy} title="复制代码">
-						{copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-						<span>{copied ? "已复制" : "复制"}</span>
-					</button>
+					<CopyMorphButton
+						text={code}
+						className="icon-btn um-code-copy-btn"
+						size={12}
+						title="复制代码"
+					/>
 				</div>
 			</div>
 			<SmoothCollapse open={!collapsed}>

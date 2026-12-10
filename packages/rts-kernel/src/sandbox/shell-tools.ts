@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import {
 	createBashToolDefinition,
 	createPowerShellToolDefinition,
@@ -9,6 +9,7 @@ import { acquireWorkspaceWriterLockAsync } from "../harness/patch-transaction.ts
 import { applyCampaignChangesToMount, streamCopyAndHash } from "../workspace/campaign-baseline.ts";
 import { assertNoSymlinkEscape, normalizeRelativeScope } from "../workspace/path-guard.ts";
 import { createSandboxedShellOperations, type SandboxedBashOperations, type SandboxPolicy } from "./sandbox-runner.ts";
+import type { ThreadTerminal } from "./thread-terminal.ts";
 
 interface IsolatedShellWrite {
 	stagingRoot: string;
@@ -37,14 +38,24 @@ export function createSandboxedShellCustomTools(
 	toolNames: readonly string[],
 	policyFactory: (cwd: string) => SandboxPolicy,
 	isolation?: IsolatedShellWrite,
+	terminal?: ThreadTerminal,
 ): ToolDefinition[] {
 	const operations = (kind: "powershell" | "bash"): SandboxedBashOperations => {
 		const base = createSandboxedShellOperations(kind, policyFactory);
-		if (!isolation) return base;
+		if (!isolation && !terminal) return base;
 		return {
 			async exec(command, cwd, options) {
+				if (terminal) {
+					cwd = terminal.cwd();
+					options = { ...options, env: terminal.environment() };
+					const result = terminal.context(command);
+					if (result !== undefined) {
+						options.onData(Buffer.from(result));
+						return { exitCode: 0 };
+					}
+				}
 				const write = literalShellWrite(command);
-				if (!write) return base.exec(command, cwd, options);
+				if (!write || !isolation) return base.exec(command, cwd, options);
 				const release = await acquireWorkspaceWriterLockAsync(isolation.locksDir, options.signal);
 				try {
 					const stage = mkdtempSync(join(isolation.stagingRoot, "shell-"));
@@ -59,7 +70,8 @@ export function createSandboxedShellCustomTools(
 						isolation.prepare(stage);
 						const result = await base.exec(command, stage, options);
 						if (result.exitCode !== 0 || options.signal?.aborted) return result;
-						isolation.before(write.target);
+						const target = relative(workingDir, join(cwd, write.target)).replaceAll("\\", "/");
+						isolation.before(target);
 						const applied = applyCampaignChangesToMount({
 							campaignWorkspaceDir: stage,
 							mountRoot: cwd,
@@ -67,7 +79,7 @@ export function createSandboxedShellCustomTools(
 							skippedPaths: [],
 							selectedPaths: [write.target],
 						});
-						if (applied.appliedPaths.length) isolation.committed(write.target);
+						if (applied.appliedPaths.length) isolation.committed(target);
 						return result;
 					} finally {
 						rmSync(stage, { recursive: true, force: true });

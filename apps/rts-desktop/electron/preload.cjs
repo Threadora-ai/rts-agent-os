@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld("rtsDesktop", {
 	pickAndUploadThreadImages: (payload) => ipcRenderer.invoke("rts:pick-and-upload-thread-images", payload),
 	getThreadAttachment: (payload) => ipcRenderer.invoke("rts:get-thread-attachment", payload),
 	deleteThreadAttachment: (payload) => ipcRenderer.invoke("rts:delete-thread-attachment", payload),
+	readEvidenceImage: (imagePath) => ipcRenderer.invoke("rts:read-evidence-image", imagePath),
 	onCampaignEvent: (callback) => {
 		const handler = (_event, payload) => {
 			callback(payload);

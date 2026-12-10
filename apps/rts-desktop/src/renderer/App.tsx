@@ -104,7 +104,38 @@ function summarizeToolArgsForMetrics(toolName: string, args: Record<string, unkn
 		if (paths.length === 1) return paths[0];
 		if (paths.length > 1) return `${paths[0]} 等 ${paths.length} 处`;
 	}
-	const raw = args.path ?? args.pattern ?? args.command ?? args.role ?? args.goal ?? args.title;
+	if (toolName === "read_batch" && Array.isArray(args.requests)) {
+		const paths = args.requests
+			.map((req) => (req && typeof req === "object" ? (req as { path?: unknown }).path : undefined))
+			.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+			.map((p) => p.trim());
+		if (paths.length === 1) return paths[0];
+		if (paths.length > 1) return `${paths[0]} 等 ${paths.length} 处`;
+	}
+	if (
+		typeof args.fromPath === "string" &&
+		args.fromPath.trim() &&
+		typeof args.toPath === "string" &&
+		args.toPath.trim()
+	) {
+		const pair = `${args.fromPath.trim()} → ${args.toPath.trim()}`;
+		return pair.length > 56 ? `${pair.slice(0, 53)}...` : pair;
+	}
+	const raw =
+		args.entryPath ??
+		args.path ??
+		args.fromPath ??
+		args.toPath ??
+		args.threadId ??
+		args.query ??
+		args.url ??
+		args.pattern ??
+		args.label ??
+		args.command ??
+		args.jobId ??
+		args.role ??
+		args.goal ??
+		args.title;
 	if (typeof raw === "string" && raw.trim()) {
 		const compact = raw.trim().replace(/\s+/g, " ");
 		return compact.length > 56 ? `${compact.slice(0, 53)}...` : compact;
@@ -162,7 +193,7 @@ const DEFAULT_PREFERENCES: DesktopPreferences = {
 	showTokenSpeed: true,
 	defaultWorkbenchOpen: false,
 	defaultStrategy: "auto",
-	defaultPermissionLevel: "read-write",
+	defaultPermissionLevel: "full-access",
 	defaultSandboxMode: "auto",
 	defaultMainProviderId: "deepseek",
 	defaultMainModelId: "deepseek-chat",
@@ -336,6 +367,9 @@ export function App() {
 	const activeThreadIdRef = useRef<string | undefined>(undefined);
 	const activeCampaignIdRef = useRef<string | undefined>(undefined);
 	const activeWorkspaceIdRef = useRef<string | undefined>(undefined);
+	const threadsRef = useRef<ThreadRecord[]>([]);
+	const workspacesRef = useRef<WorkspaceMountRecord[]>([]);
+	const createThreadFallbackRef = useRef<(workspaceId?: string) => Promise<void>>(async () => {});
 	const threadFenceRef = useRef(createThreadFenceTracker());
 	const workbenchOpenRef = useRef(workbenchOpen);
 	const snapshotGenRef = useRef(0);
@@ -394,6 +428,14 @@ export function App() {
 	useEffect(() => {
 		activeWorkspaceIdRef.current = activeWorkspaceId;
 	}, [activeWorkspaceId]);
+
+	useEffect(() => {
+		threadsRef.current = threads;
+	}, [threads]);
+
+	useEffect(() => {
+		workspacesRef.current = workspaces;
+	}, [workspaces]);
 
 	useEffect(() => {
 		workbenchOpenRef.current = workbenchOpen;
@@ -540,6 +582,10 @@ export function App() {
 	useEffect(() => {
 		document.documentElement.dataset.theme = theme;
 	}, [theme]);
+
+	useEffect(() => {
+		document.documentElement.dataset.reducedMotion = preferences.reducedMotion ? "true" : "false";
+	}, [preferences.reducedMotion]);
 
 	useEffect(() => {
 		window.__RTS_SET_THEME__ = (next) => {
@@ -927,6 +973,34 @@ export function App() {
 		};
 	}, []);
 
+	const syncDeletedThreadLocally = useCallback(
+		async (deletedThreadId: string) => {
+			setDraftsByThread((prev) => {
+				if (!(deletedThreadId in prev)) return prev;
+				const next = { ...prev };
+				delete next[deletedThreadId];
+				return next;
+			});
+			const remaining = threadsRef.current.filter((t) => t.threadId !== deletedThreadId);
+			threadsRef.current = remaining;
+			setThreads(remaining);
+			if (activeThreadIdRef.current === deletedThreadId) {
+				resetNormalSessionState();
+				await desktopApi.unsubscribeThread().catch(() => {});
+				if (remaining.length > 0) {
+					await loadThreadSnapshot(remaining[0].threadId);
+				} else {
+					const fallbackWs =
+						activeWorkspaceIdRef.current && activeWorkspaceIdRef.current !== UNBOUND_WORKSPACE_ID
+							? activeWorkspaceIdRef.current
+							: workspacesRef.current[0]?.workspaceId;
+					await createThreadFallbackRef.current(fallbackWs);
+				}
+			}
+		},
+		[loadThreadSnapshot, resetNormalSessionState],
+	);
+
 	// Subscribe to real-time kernel thread events
 	useEffect(() => {
 		const triggerResync = (tid: string, reason: string) => {
@@ -935,6 +1009,23 @@ export function App() {
 			void loadThreadSnapshot(tid).catch((err) => {
 				setBannerError(err instanceof Error ? err.message : String(err));
 			});
+		};
+
+		const applyMetaUpdated = (data: unknown, fallbackThreadId: string, eventAt: string) => {
+			const meta = data as { threadId?: string; title?: string; updatedAt?: string } | undefined;
+			const targetId = meta?.threadId || fallbackThreadId;
+			if (!targetId) return;
+			setThreads((prev) =>
+				prev.map((t) =>
+					t.threadId === targetId
+						? {
+								...t,
+								...(typeof meta?.title === "string" && meta.title.trim() ? { title: meta.title } : {}),
+								updatedAt: typeof meta?.updatedAt === "string" ? meta.updatedAt : eventAt,
+							}
+						: t,
+				),
+			);
 		};
 
 		const unsub = desktopApi.onThreadEvent((frame: ThreadStreamFrame) => {
@@ -949,6 +1040,12 @@ export function App() {
 				if (evt.kind === "thread.state") {
 					const updated = (evt.data as { thread: ThreadRecord }).thread;
 					setThreads((prev) => prev.map((t) => (t.threadId === updated.threadId ? updated : t)));
+				} else if ((evt.kind as string) === "thread.meta.updated") {
+					applyMetaUpdated(evt.data, evt.threadId, evt.at);
+				} else if ((evt.kind as string) === "thread.deleted") {
+					const del = evt.data as { threadId?: string } | undefined;
+					void syncDeletedThreadLocally(del?.threadId || evt.threadId);
+					pushToast("已按你的要求清理该会话", "ok");
 				}
 				return;
 			}
@@ -1433,10 +1530,20 @@ export function App() {
 					});
 					break;
 				}
+				case "thread.meta.updated": {
+					applyMetaUpdated(evt.data, evt.threadId, evt.at);
+					break;
+				}
+				case "thread.deleted": {
+					const del = evt.data as { threadId?: string } | undefined;
+					void syncDeletedThreadLocally(del?.threadId || evt.threadId);
+					pushToast("已按你的要求清理该会话", "ok");
+					break;
+				}
 			}
 		});
 		return unsub;
-	}, [loadThreadSnapshot, refreshThreadFiles]);
+	}, [loadThreadSnapshot, pushToast, refreshThreadFiles, syncDeletedThreadLocally]);
 
 	// Subscribe to real-time RTS campaign battlefield events
 	useEffect(() => {
@@ -1864,7 +1971,7 @@ export function App() {
 			workspaceId: ws.workspaceId,
 			sandboxMode: preferences.defaultSandboxMode === "worktree" ? "worktree" : "direct",
 			permissionLevel:
-				preferences.defaultPermissionLevel === "none" ? "read-write" : preferences.defaultPermissionLevel,
+				preferences.defaultPermissionLevel === "none" ? "full-access" : preferences.defaultPermissionLevel,
 		});
 		if (!threadFenceRef.current.isCurrent(before)) return;
 		const snap = res.snapshot;
@@ -2004,31 +2111,13 @@ export function App() {
 	const handleDeleteThread = async (threadId: string) => {
 		try {
 			await desktopApi.deleteThread(threadId);
-			setDraftsByThread((prev) => {
-				if (!(threadId in prev)) return prev;
-				const next = { ...prev };
-				delete next[threadId];
-				return next;
-			});
-			const remaining = threads.filter((t) => t.threadId !== threadId);
-			setThreads(remaining);
-			if (activeThreadId === threadId) {
-				resetNormalSessionState();
-				await desktopApi.unsubscribeThread();
-				if (remaining.length > 0) {
-					await loadThreadSnapshot(remaining[0].threadId);
-				} else {
-					const fallbackWs =
-						activeWorkspaceIdRef.current && activeWorkspaceIdRef.current !== UNBOUND_WORKSPACE_ID
-							? activeWorkspaceIdRef.current
-							: workspaces[0]?.workspaceId;
-					await handleCreateThread(fallbackWs);
-				}
-			}
+			await syncDeletedThreadLocally(threadId);
 		} catch (err) {
 			setBannerError(err instanceof Error ? err.message : String(err));
 		}
 	};
+
+	createThreadFallbackRef.current = handleCreateThread;
 
 	const handleDeleteWorkspace = async (workspaceId: string) => {
 		setBannerError(null);

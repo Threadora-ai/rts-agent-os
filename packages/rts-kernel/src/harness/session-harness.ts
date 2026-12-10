@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { type Api, clampThinkingLevel, type Model } from "@earendil-works/pi-ai";
 import {
@@ -135,21 +136,57 @@ export function createMediatedWriteCustomTools(options: MediatedWriteToolsOption
 	}
 	if (options.toolNames.includes("edit")) {
 		const editBase = createEditToolDefinition(workingDir);
-		const edit: typeof editBase = {
+		const parameters = Type.Object({ ...editBase.parameters.properties, expectedHash: Type.Optional(Type.String()) });
+		const edit: ToolDefinition<typeof parameters, Awaited<ReturnType<typeof editBase.execute>>["details"]> = {
 			...editBase,
+			parameters,
 			executionMode: "sequential",
 			execute: (id, input, signal, ...rest) =>
 				runMediatedExecute("edit", input.path, signal, async (path) => {
+					const full = assertNoSymlinkEscape(workingDir, path, { checkHardLinks: true });
+					const bytes = readFileSync(full);
+					if (input.expectedHash !== undefined) {
+						const current = createHash("sha256").update(bytes).digest("hex");
+						if (current !== input.expectedHash) throw new Error("STALE_EDIT contentHash=" + current);
+					}
+					const source = bytes.toString("utf8").replace(/\r\n/g, "\n");
+					for (const change of input.edits) {
+						const needle = change.oldText.replace(/\r\n/g, "\n");
+						if (source.includes(needle)) continue;
+						// Require the model to re-read the exact bytes before changing a fuzzy match.
+						const whitespace = (value: string) => value.replace(/\u3000/g, " ").replace(/[ \t]+$/gm, "");
+						const normalized = whitespace(needle),
+							normalizedSource = whitespace(source);
+						const first = normalized ? normalizedSource.indexOf(normalized) : -1;
+						const ambiguous = first >= 0 && normalizedSource.indexOf(normalized, first + 1) >= 0;
+						throw new Error(
+							explainEditMismatch(
+								full,
+								needle,
+								ambiguous
+									? "ambiguous_multiple_matches: multiple occurrences"
+									: "not_found_with_nearest_hint: old text differs from file",
+							),
+						);
+					}
 					try {
 						return await editBase.execute(id, { ...input, path }, signal, ...rest);
 					} catch (error) {
 						if (!(error instanceof Error) || !/^(?:Could not find |Found \d+ occurrences )/.test(error.message))
 							throw error;
 						const index = Number(/edits\[(\d+)\]/.exec(error.message)?.[1] ?? 0);
-						const full = assertNoSymlinkEscape(workingDir, path, { checkHardLinks: true });
-						throw new Error(explainEditMismatch(full, input.edits[index].oldText, error.message), {
-							cause: error,
-						});
+						throw new Error(
+							explainEditMismatch(
+								full,
+								input.edits[index].oldText,
+								(/^Found /.test(error.message)
+									? "ambiguous_multiple_matches: "
+									: "not_found_with_nearest_hint: ") + error.message,
+							),
+							{
+								cause: error,
+							},
+						);
 					}
 				}),
 		};
@@ -165,6 +202,7 @@ export interface TransactionalPatchToolOptions {
 	locksDir: string;
 	protectedDirs?: readonly string[];
 	approvedDeletesByCallId: Map<string, ReadonlySet<string>>;
+	allowDirectDelete?: () => boolean;
 	checkPermission?: () => string | undefined;
 	getWriteBlockReason?: () => string | undefined;
 	verifyOpScopes?: (operations: PatchOp[]) => string | undefined;
@@ -199,7 +237,13 @@ export function createTransactionalPatchFilesTool(options: TransactionalPatchToo
 		exposure: "direct",
 		defaultActive: true,
 		async execute(toolCallId: string, input: Static<typeof patchParameters>, signal?: AbortSignal) {
-			const approvedDeletePaths = options.approvedDeletesByCallId.get(toolCallId);
+			const approvedDeletePaths = options.allowDirectDelete?.()
+				? new Set(
+						input.operations
+							.filter((op) => op.kind === "delete")
+							.map((op) => resolveCandidateToRelativeScope(options.workingDir, op.path)),
+					)
+				: options.approvedDeletesByCallId.get(toolCallId);
 			options.approvedDeletesByCallId.delete(toolCallId);
 			if (signal?.aborted) {
 				throw new Error("Turn is aborting");

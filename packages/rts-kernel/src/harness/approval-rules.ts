@@ -139,12 +139,24 @@ export function parseActionContextJson(raw: unknown): ThreadApprovalActionContex
 		}
 		return {
 			kind: "shell_command",
+			...(typeof obj.workspaceRoot === "string" ? { workspaceRoot: obj.workspaceRoot } : {}),
 			workspaceId: obj.workspaceId,
 			workingDir: obj.workingDir,
 			permissionLevel: obj.permissionLevel as PermissionLevel,
 			sandboxMode: obj.sandboxMode,
 			shellKind: obj.shellKind,
 			command: obj.command,
+			...ownerFields,
+		};
+	}
+	if (obj.kind === "session_delete" && typeof obj.targetThreadId === "string" && obj.targetThreadId) {
+		return {
+			kind: "session_delete",
+			targetThreadId: obj.targetThreadId,
+			workspaceId: obj.workspaceId,
+			workingDir: obj.workingDir,
+			permissionLevel: obj.permissionLevel as PermissionLevel,
+			sandboxMode: obj.sandboxMode,
 			...ownerFields,
 		};
 	}
@@ -175,7 +187,9 @@ export function doesActionContextMatchThread(
 		ctx.workspaceId === thread.workspaceId &&
 		ctx.permissionLevel === thread.permissionLevel &&
 		ctx.sandboxMode === thread.sandboxMode &&
-		canonicalizeApprovalWorkingDir(ctx.workingDir) === canonicalizeApprovalWorkingDir(thread.workingDir)
+		canonicalizeApprovalWorkingDir(
+			ctx.kind === "shell_command" ? (ctx.workspaceRoot ?? ctx.workingDir) : ctx.workingDir,
+		) === canonicalizeApprovalWorkingDir(thread.workingDir)
 	);
 }
 

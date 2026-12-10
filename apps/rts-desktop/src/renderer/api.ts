@@ -133,6 +133,14 @@ export const desktopApi = {
 	}> {
 		return bridge().openFolder(target);
 	},
+	readEvidenceImage(imagePath: string): Promise<{
+		ok: boolean;
+		mimeType?: string;
+		dataUrl?: string;
+		error?: string;
+	}> {
+		return bridge().readEvidenceImage(imagePath);
+	},
 	getRegistry(): Promise<RegistryResponse> {
 		return callKernel("GET", "/v1/registry");
 	},

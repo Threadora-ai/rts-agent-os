@@ -28,6 +28,9 @@ import {
 } from "./path-guard.ts";
 
 const IGNORED_DIRS = new Set([".git", "node_modules", ".next", ".turbo", "dist", "campaigns", ".rts-worktrees"]);
+export function ignoredWorkspaceEntry(name: string): boolean {
+	return IGNORED_DIRS.has(name);
+}
 const MAX_PREVIEW_FILE_BYTES = 1024 * 1024;
 const MAX_DIFF_TEXT_BYTES = 512 * 1024;
 

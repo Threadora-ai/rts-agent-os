@@ -11,7 +11,7 @@ import { listWorkspaceFiles } from "../workspace/workspace-mounts.ts";
 import { resolveProtectedDirKeys } from "./permission-policy.ts";
 import { formatBatchSlice, inspectionPath, readBatch } from "./workspace-inspection.ts";
 
-type DiagnosticKind = "auto" | "typecheck" | "test" | "web_syntax";
+type DiagnosticKind = "merge" | "auto" | "typecheck" | "test" | "web_syntax";
 interface Diagnostic {
 	file?: string;
 	line?: number;
@@ -83,13 +83,16 @@ export async function runDiagnostics(
 		const pkg = hasPackage
 			? JSON.parse(readFileSync(inspectionPath(root, "package.json", protectedKeys).full, "utf8"))
 			: {};
-		if (kind === "auto" || kind === "web_syntax") {
-			for (const file of inputs.filter((p) => webFile.test(p))) {
+		if (kind === "auto" || kind === "merge" || kind === "web_syntax") {
+			for (const file of inputs.filter(
+				(p) => webFile.test(p) || (kind === "merge" && !hasConfig && /\.[cm]?ts$/i.test(p)),
+			)) {
 				// TypeScript owns JSONC project configuration, including comments and trailing commas.
-				if (kind === "auto" && /(?:^|\/)tsconfig(?:\.[^/]+)?\.json$/i.test(file) && hasConfig) continue;
+				if ((kind === "auto" || kind === "merge") && /(?:^|\/)tsconfig(?:\.[^/]+)?\.json$/i.test(file) && hasConfig)
+					continue;
 				policy.signal?.throwIfAborted();
 				const { full } = inspectionPath(root, file, protectedKeys);
-				if (/\.[cm]?js$/i.test(file)) {
+				if (/\.[cm]?[jt]s$/i.test(file)) {
 					await check(root, process.execPath, ["--check", full], "node --check " + file, file);
 					continue;
 				}
@@ -120,7 +123,10 @@ export async function runDiagnostics(
 				}
 			}
 		}
-		const typecheck = kind === "typecheck" || (kind === "auto" && (hasConfig || !!pkg.scripts?.check));
+		const typecheck =
+			(kind === "merge" && hasConfig) ||
+			kind === "typecheck" ||
+			(kind === "auto" && (hasConfig || !!pkg.scripts?.check));
 		const tests = inputs.filter((p) => nodeTest.test(p));
 		const script: unknown = pkg.scripts?.test;
 		const testScript = typeof script === "string" && !/no test specified/i.test(script) ? script : undefined;
@@ -152,7 +158,12 @@ export async function runDiagnostics(
 						try {
 							tsc = req.resolve("typescript/package.json");
 						} catch {
-							tsc = createRequire(import.meta.url).resolve("typescript/package.json");
+							const compiler = createRequire(import.meta.url)
+								.resolve.paths("typescript")
+								?.map((p) => join(p, "typescript", "package.json"))
+								.find((p) => existsSync(p));
+							if (!compiler) throw new Error("TypeScript compiler unavailable for this workspace");
+							tsc = compiler;
 						}
 						tsc = join(dirname(tsc), "bin", "tsc");
 						await check(stage, process.execPath, [tsc, "--noEmit", "--pretty", "false"], "tsc --noEmit");

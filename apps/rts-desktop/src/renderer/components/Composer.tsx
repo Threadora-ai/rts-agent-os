@@ -19,6 +19,7 @@ import {
 } from "../utils/model-resolver.ts";
 import { handleSpotlightMove } from "../utils/spotlight.ts";
 import { FolderIcon, ImageIcon, SendIcon, SparklesIcon, StopIcon, XIcon } from "./Icons.tsx";
+import { PaperPlaneSendButton } from "./ui-moments/index.ts";
 
 const MAX_COMPOSER_IMAGES = 4;
 const MAX_COMPOSER_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -859,7 +860,7 @@ export function Composer({
 								role="radiogroup"
 								aria-label="对话风格"
 								style={{ "--style-idx": styleIndex } as CSSProperties}
-								title="一键切换注入模型的对话风格：Claude 温润（去 AI 味/自然段落）、标准伙伴、极简干练"
+								title="一键切换注入模型的对话风格：Claude 温润（极致温柔共情 / 去 AI 味）、标准伙伴、极简干练"
 							>
 								<span className="style-pill-thumb" aria-hidden="true" />
 								<button
@@ -925,16 +926,14 @@ export function Composer({
 								</button>
 							</>
 						) : (
-							<button
-								type="button"
-								className="btn-send"
+							<PaperPlaneSendButton
 								disabled={!canSend}
-								onClick={() => void triggerSend("send")}
+								onSend={() => void triggerSend("send")}
 								title={mainConfigured ? "发送消息" : "配置密钥并发送"}
-								aria-label="发送消息"
+								ariaLabel="发送消息"
 							>
 								<SendIcon size={15} />
-							</button>
+							</PaperPlaneSendButton>
 						)}
 					</div>
 				</div>

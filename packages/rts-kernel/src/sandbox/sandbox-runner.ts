@@ -200,14 +200,19 @@ export async function runSandboxedProcess(
 	executable: string,
 	args: readonly string[],
 	policy: SandboxPolicy,
-	hooks?: { onData?: (chunk: Buffer) => void; stdinText?: string },
+	hooks?: {
+		onData?: (chunk: Buffer) => void;
+		onStarted?: (pid: number) => void;
+		streamOnly?: boolean;
+		stdinText?: string;
+	},
 ): Promise<SandboxRunResult> {
 	const started = Date.now();
 	const guarantees = getGuarantees(policy, "async");
 	validatePolicy(policy);
 	if (policy.signal?.aborted) return abortedResult(started, guarantees);
 
-	const prepared = prepareRun(executable, args, policy);
+	const prepared = prepareRun(executable, args, policy, hooks?.streamOnly);
 	try {
 		if (policy.signal?.aborted) return abortedResult(started, guarantees);
 
@@ -217,6 +222,9 @@ export async function runSandboxedProcess(
 				...invocationOptions(prepared),
 				detached: grouped,
 				stdio: ["pipe", "pipe", "pipe"],
+			});
+			child.once("spawn", () => {
+				if (child.pid) hooks?.onStarted?.(child.pid);
 			});
 			const stdout: Buffer[] = [];
 			const stderr: Buffer[] = [];
@@ -242,7 +250,7 @@ export async function runSandboxedProcess(
 				try {
 					if (grouped) {
 						killGroup();
-					} else if (windows && policy.mode === "host-unsandboxed" && child.pid) {
+					} else if (windows && (policy.mode === "host-unsandboxed" || hooks?.streamOnly) && child.pid) {
 						try {
 							const system32 = join(process.env.SystemRoot || "C:\\Windows", "System32");
 							execFileSync(join(system32, "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], {
@@ -270,8 +278,10 @@ export async function runSandboxedProcess(
 			const onAbort = (): void => stop("abort");
 
 			const collect = (target: Buffer[], chunk: Buffer): void => {
-				target.push(chunk);
-				combined.push(chunk);
+				if (!hooks?.streamOnly) {
+					target.push(chunk);
+					combined.push(chunk);
+				}
 				if (failure || !hooks?.onData) return;
 				try {
 					// A hook may retain or mutate its buffer.
@@ -511,7 +521,12 @@ function abortedResult(started: number, guarantees: SandboxGuarantees): SandboxR
 	};
 }
 
-function prepareRun(executable: string, args: readonly string[], policy: SandboxPolicy): PreparedRun {
+function prepareRun(
+	executable: string,
+	args: readonly string[],
+	policy: SandboxPolicy,
+	background = false,
+): PreparedRun {
 	const low = policy.mode === "low-integrity";
 	const cwd = resolve(policy.workingDir);
 	const cacheDir = resolve(policy.sandboxCacheDir ?? join(tmpdir(), "rts-sandbox-bin"));
@@ -519,12 +534,12 @@ function prepareRun(executable: string, args: readonly string[], policy: Sandbox
 	let controlDir: string | undefined;
 	try {
 		if (!statSync(cwd).isDirectory()) throw new Error(`Working directory is not a directory: ${cwd}`);
-		const compiler = low ? resolveCompiler(policy) : undefined;
+		const compiler = low || (windows && background) ? resolveCompiler(policy) : undefined;
 		const helper =
 			compiler === undefined ? undefined : ensureHelper(cacheDir, compiler.workingPath, compiler.cacheIdentity);
 		const preload = policy.networkGuard === "allow" ? undefined : ensureNetworkPreload(cacheDir);
 
-		if (helper !== undefined) {
+		if (helper !== undefined && low) {
 			runTempDir = mkdtempSync(join(dirname(cacheDir), "rts-sbx-run-"));
 			labelLowIntegrity(runTempDir);
 			for (const name of new Set(Object.values(redirectedEnvironment))) {
@@ -544,7 +559,7 @@ function prepareRun(executable: string, args: readonly string[], policy: Sandbox
 			setEnvironmentValue(env, "ELECTRON_RUN_AS_NODE", "1");
 		}
 		const invocation = makeInvocation(executable, args, cwd, env);
-		if (helper === undefined || runTempDir === undefined) return { invocation, cwd, env };
+		if (helper === undefined) return { invocation, cwd, env };
 
 		controlDir = mkdtempSync(join(dirname(helper), "launch-"));
 		const manifestPath = join(controlDir, "manifest");
@@ -572,6 +587,7 @@ function prepareRun(executable: string, args: readonly string[], policy: Sandbox
 				TEMP: controlDir,
 				TMP: controlDir,
 				RTS_SANDBOX_CHILD_ENVIRONMENT: environmentPath,
+				RTS_SANDBOX_JOB_ONLY: low ? "0" : "1",
 				RTS_SANDBOX_HELPER_STATUS: statusPath,
 			},
 			runTempDir,
@@ -879,7 +895,7 @@ function quoteWin32Arg(value: string, force = false): string {
 	return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, "$&$&")}"`;
 }
 
-function powerShellCommand(command: string): { executable: string; args: string[] } {
+export function powerShellCommand(command: string): { executable: string; args: string[] } {
 	const systemPowerShell = windows
 		? join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 		: undefined;
@@ -1136,6 +1152,8 @@ internal static class Program
 			pEnvironment = Marshal.AllocHGlobal(environment.Length);
 			Marshal.Copy(environment, 0, pEnvironment, environment.Length);
 
+			bool jobOnly = Environment.GetEnvironmentVariable("RTS_SANDBOX_JOB_ONLY") == "1";
+			if (!jobOnly) {
 			Check(OpenProcessToken(GetCurrentProcess(), 0x0002 | 0x0001 | 0x0008 | 0x0080, out hProc), "OpenProcessToken");
 			uint elevated, returnedLength;
 			Check(GetTokenInformation(hProc, 20, out elevated, 4, out returnedLength), "GetTokenInformation(TokenElevation)");
@@ -1153,6 +1171,7 @@ internal static class Program
 			Check(SetTokenInformation(hLow, 25, pTml, (uint)labelSize + GetLengthSid(pSid)),
 				"SetTokenInformation(TokenIntegrityLevel)");
 
+			}
 			hJob = CreateJobObjectW(IntPtr.Zero, null);
 			Check(hJob != IntPtr.Zero, "CreateJobObjectW");
 			var limits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
@@ -1217,9 +1236,12 @@ internal static class Program
 			si.lpAttributeList = attrList;
 
 			// The job handle is non-inheritable and child handles are explicitly allowlisted.
-			Check(CreateProcessAsUserW(hLow, null, new StringBuilder(cmdLine), IntPtr.Zero, IntPtr.Zero, inheritCount > 0,
+			bool created = jobOnly ? CreateProcessW(null, new StringBuilder(cmdLine), IntPtr.Zero, IntPtr.Zero, inheritCount > 0,
+				ExtendedStartupInfoPresent | CreateNoWindow | CreateUnicodeEnvironment,pEnvironment,cwd,ref si,out pi) :
+				CreateProcessAsUserW(hLow, null, new StringBuilder(cmdLine), IntPtr.Zero, IntPtr.Zero, inheritCount > 0,
 				ExtendedStartupInfoPresent | CreateNoWindow | CreateUnicodeEnvironment,
-				pEnvironment, cwd, ref si, out pi), "CreateProcessAsUserW");
+				pEnvironment, cwd, ref si, out pi);
+			Check(created, jobOnly ? "CreateProcessW" : "CreateProcessAsUserW");
 			File.WriteAllText(statusPath, "ready", utf8);
 
 			Check(WaitForSingleObject(pi.hProcess, Infinite) == 0, "WaitForSingleObject");
@@ -1395,6 +1417,9 @@ internal static class Program
 
 	[DllImport("kernel32.dll", SetLastError = true)]
 	private static extern bool GetHandleInformation(IntPtr handle, out uint flags);
+
+	[DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+	private static extern bool CreateProcessW(string application, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string cwd, ref STARTUPINFOEX startup, out PROCESS_INFORMATION process);
 
 	[DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
 	private static extern bool CreateProcessAsUserW(IntPtr token, string application, StringBuilder commandLine,

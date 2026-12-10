@@ -1,6 +1,23 @@
-# RTS-Agent OS (`v0.3.0`)
+# RTS-Agent OS (`v0.4.0`)
 
 > 专为国产大模型打造的深度思考与红蓝对抗 Harness —— 通过 **RTS 思维链降噪隔离**、**严苛按轮文件所有权** 与 **Chromium 实证式红蓝攻防闭环**，让轻量 / 国产大模型也能稳定交付结构严谨、交互完整、经得起真实验证的工程作品。
+
+---
+
+## `v0.4.0` 新增核心升级
+
+1. **Lusion 黑曜剧场 × Claude 清爽阅读舞台**
+   - 内置 OFL `Geist` / `Geist Mono` 字体，融合磁吸粒子点阵、3D 倾角光斑卡片与物理微交互控件（流体开关 `InkSwitch`、叶片切换 `LeafTabs`、纸飞机发送动效、数字翻牌 `OdometerNumber`、复制变形按钮及一键「减弱动效」开关）。
+   - 主对话采用居中专注单栏排版与静默可折叠思考条，默认收起右侧工作台并在顶栏提供「全权自主 ↔ 标准读写」一键切换；交付卡直接内联渲染 **Chromium 桌面/窄屏截图与双帧动效灯箱**。
+2. **完整工程工具与浏览器双手补齐**
+   - **主模型直接真机验图 (`browser_verify`) + 零 LLM 视觉预检**：蓝方主模型编写 HTML/SVG 后可随时亲自调起内置 Chromium 采集截图与控制台报错；关闭红蓝对抗时也会自动挂接零 LLM 视觉预检结果。
+   - **安全联网查文档 (`web_search` / `web_fetch`)**：连接前与逐跳重定向强制执行内网/保留 IP（SSRF）拦截，提纯官方正文与链接。
+   - **持久终端、后台进程与轻量代码智能**：支持跨步骤保留工作区目录上下文及 `bg_start` / `bg_output` / `bg_stop`（带 Windows 进程树销毁防残留）；新增零重依赖 `code_outline` / `find_symbol`、`edit` 过期哈希（`expectedHash`）校验、`delegate_subagent` 超时/请求预算及 `run_parallel_sectors` 合并前诊断。
+3. **极致温柔 Claude 灵魂与自主会话/文件管理**
+   - 强化 `claude` 引导风格并内置可见性格技能 `claude-gentle-companion`（温柔接住三步法、禁绝冷硬拒绝）。
+   - 解锁自由对话与工作区内的会话整理双手（`list_threads` / `rename_thread` / `delete_thread` 确认删除），新增带 Checkpoint 一键回退的文件双手（`delete_file` / `move_file`），默认开启「全权自主」权限并保留系统级毁灭指令硬拦截。
+
+---
 
 同样是调用 DeepSeek、智谱 GLM、通义千问、Kimi 或豆包，传统通用客户端往往只是“把文件工具接上就开跑”，很容易出现上下文噪声膨胀、跨会话文件串场、无谓重复读档与“自夸式过审”。
 
@@ -71,9 +88,9 @@ npm --prefix apps/rts-desktop run verify:beta-launch
 
 ---
 
-## 欢迎体验与反馈（v0.3.0）
+## 欢迎体验与反馈（v0.4.0）
 
-这是面向国产大模型工程化体验的 **`0.3.0`** 版本。欢迎下载试用并随时在 [GitHub Issues](../../issues/new/choose) 分享你在思考深度、按轮隔离效率、Chromium 红蓝实测或桌面端手感中的 Bug 与建议！
+这是面向国产大模型工程化体验的 **`0.4.0`** 版本。欢迎下载试用并随时在 [GitHub Issues](../../issues/new/choose) 分享你在思考深度、按轮隔离效率、Chromium 实测或桌面端手感中的 Bug 与建议！
 
 ---
 

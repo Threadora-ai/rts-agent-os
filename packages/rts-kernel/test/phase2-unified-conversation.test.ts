@@ -133,7 +133,8 @@ function createAsyncMockServer(handler: (ctx: MockRequestContext) => Promise<Moc
 		res.writeHead(200, {
 			"content-type": "text/event-stream",
 			"cache-control": "no-cache",
-			connection: "keep-alive",
+			// Each simulated SSE response finishes here. Start the next sector request on a fresh socket.
+			connection: "close",
 		});
 		const send = (obj: unknown) => {
 			res.write(`data: ${JSON.stringify(obj)}\n\n`);

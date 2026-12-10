@@ -50,6 +50,7 @@ import {
 } from "./Icons.tsx";
 import { EcosystemTab } from "./EcosystemTab.tsx";
 import { resolveWorkspaceCategory } from "./Sidebar.tsx";
+import { InkSwitch } from "./ui-moments/index.ts";
 
 interface SettingsViewProps {
 	activeTab: SettingsTabId;
@@ -145,17 +146,17 @@ const PERMISSION_TIERS: Array<{
 	},
 	{
 		id: "read-write",
-		title: "可读写",
-		badge: "推荐日常",
-		summary: "可自由读写工程文件并派驻子代理；项目脚本与终端修改命令需你点确认后再跑。",
-		allows: ["读写工程文件", "脚本与命令需审批"],
+		title: "标准读写",
+		badge: "谨慎审批",
+		summary: "可自由读写工程文件并派驻子代理；脚本、删文件与终端命令需你点确认后再跑。",
+		allows: ["读写工程文件", "删改与脚本需审批"],
 	},
 	{
 		id: "full-access",
-		title: "全权接管",
-		badge: "工程免审批",
-		summary: "自动放行项目构建、测试与读写操作（仍拦截格式化磁盘等毁灭性系统指令）。",
-		allows: ["自主改代码并跑测", "毁灭性命令仍拦截"],
+		title: "全权自主（推荐）",
+		badge: "顺畅接管",
+		summary: "工作区内可直接运行构建/测试、增改移动或删除文件，每轮均受一键回退保护；仍拦截系统级破坏指令。",
+		allows: ["全工作区直接操作与跑测", "支持每轮一键回退"],
 	},
 ];
 
@@ -628,8 +629,8 @@ export function SettingsView({
 											<span className="sw-line short" />
 										</div>
 										<div className="theme-card-meta">
-											<strong>Codex 深炭（Dark）</strong>
-											<span>低对比护眼暗色工作台</span>
+											<strong>Lusion 黑曜（Dark）</strong>
+											<span>深邃黑曜暖橙微光剧场</span>
 										</div>
 									</button>
 
@@ -714,7 +715,7 @@ export function SettingsView({
 										type="button"
 										className={`choice-card ${preferences.interactionStyle === "claude" || (preferences.interactionStyle !== "warm" && preferences.interactionStyle !== "concise") ? "is-selected" : ""}`}
 										data-testid="interaction-style-claude"
-										onClick={() => void savePref({ interactionStyle: "claude" }, "已开启「Claude 温润」对话风格")}
+										onClick={() => void savePref({ interactionStyle: "claude" }, "已开启「Claude 极致温柔」对话风格")}
 									>
 										<div className="choice-card-top">
 											<span className="choice-radio">
@@ -723,10 +724,10 @@ export function SettingsView({
 													<span className="choice-radio-dot" />
 												)}
 											</span>
-											<strong>Claude 温润（推荐）</strong>
+											<strong>Claude 极致温柔（推荐）</strong>
 										</div>
 										<div className="choice-card-desc">
-											自然段落优先、温柔共情不捧杀、消除机械客服腔与列表墙，专为轻量及国产模型打磨真人语感。
+											自然温柔共情、认真满足合理诉求、绝不冷冰冰反驳说教；受限时轻声给出可走通路径并主动询问贴心建议。
 										</div>
 									</button>
 									<button
@@ -793,17 +794,31 @@ export function SettingsView({
 										<strong>启动时默认展开右侧工作台</strong>
 										<span>关闭后聚焦中间对话区，随时可用 Ctrl+B 或右上角按钮切换。</span>
 									</div>
-									<button
-										type="button"
-										role="switch"
-										aria-checked={preferences.defaultWorkbenchOpen}
-										className={`toggle-switch ${preferences.defaultWorkbenchOpen ? "is-on" : ""}`}
-										onClick={() =>
+									<InkSwitch
+										checked={Boolean(preferences.defaultWorkbenchOpen)}
+										onToggle={() =>
 											void savePref({ defaultWorkbenchOpen: !preferences.defaultWorkbenchOpen })
 										}
-									>
-										<span className="toggle-thumb" />
-									</button>
+										ariaLabel="启动时默认展开右侧工作台"
+									/>
+								</div>
+
+								<div className="setting-row">
+									<div className="setting-row-copy">
+										<strong>减弱动效（极简省电模式）</strong>
+										<span>关闭数字翻牌、磁吸粒子场与弹簧物理反馈，适合远程桌面或低功耗续航。</span>
+									</div>
+									<InkSwitch
+										checked={Boolean(preferences.reducedMotion)}
+										testId="reduced-motion-switch"
+										onToggle={() =>
+											void savePref(
+												{ reducedMotion: !preferences.reducedMotion },
+												!preferences.reducedMotion ? "已开启减弱动效模式" : "已恢复流体物理动效",
+											)
+										}
+										ariaLabel="减弱动效（极简省电模式）"
+									/>
 								</div>
 							</div>
 

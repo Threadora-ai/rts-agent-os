@@ -5024,14 +5024,23 @@ export class SqliteStore {
 		return row ? this.mapThreadRow(row) : undefined;
 	}
 
-	listThreads(workspaceId?: string): ThreadRecord[] {
+	renameThread(threadId: string, title: string): ThreadRecord | undefined {
+		return this.runInTransaction(() => {
+			this.db
+				.prepare("UPDATE threads SET title=?, updated_at=? WHERE thread_id=?")
+				.run(title, new Date().toISOString(), threadId);
+			return this.getThread(threadId);
+		});
+	}
+
+	listThreads(workspaceId?: string, limit = -1): ThreadRecord[] {
 		const rows = workspaceId
 			? (this.db
-					.prepare("SELECT * FROM threads WHERE workspace_id = ? ORDER BY updated_at DESC")
-					.all(workspaceId) as unknown as Array<Record<string, unknown>>)
-			: (this.db.prepare("SELECT * FROM threads ORDER BY updated_at DESC").all() as unknown as Array<
-					Record<string, unknown>
-				>);
+					.prepare("SELECT * FROM threads WHERE workspace_id = ? ORDER BY updated_at DESC, thread_id LIMIT ?")
+					.all(workspaceId, limit) as unknown as Array<Record<string, unknown>>)
+			: (this.db
+					.prepare("SELECT * FROM threads ORDER BY updated_at DESC, thread_id LIMIT ?")
+					.all(limit) as unknown as Array<Record<string, unknown>>);
 		return rows.map((r) => this.mapThreadRow(r));
 	}
 
@@ -5679,7 +5688,7 @@ export class SqliteStore {
 		sandboxMode: WorkspaceSandboxMode;
 		shellKind: ApprovalShellKind;
 		command: string;
-		expectedOwner?: { ownerId: string; ownerGeneration: number };
+		expectedOwner?: { ownerId: string; ownerGeneration: number; workspaceRoot?: string };
 	}): ApprovalRuleRecord | undefined {
 		const signature = parseCommandForApproval(query.command, query.shellKind);
 		if (!signature.reusable) return undefined;
@@ -5699,7 +5708,7 @@ export class SqliteStore {
 					liveThread.permissionLevel !== query.permissionLevel ||
 					liveThread.sandboxMode !== query.sandboxMode ||
 					canonicalizeApprovalWorkingDir(liveThread.workingDir) !==
-						canonicalizeApprovalWorkingDir(query.workingDir)
+						canonicalizeApprovalWorkingDir(query.expectedOwner.workspaceRoot ?? query.workingDir)
 				) {
 					return undefined;
 				}
@@ -5798,7 +5807,10 @@ export class SqliteStore {
 				}
 			}
 
-			if ((card.kind === "shell_command" || card.kind === "patch_delete") && params.chosenOptionId !== "deny") {
+			if (
+				(card.kind === "shell_command" || card.kind === "patch_delete" || card.kind === "session_delete") &&
+				params.chosenOptionId !== "deny"
+			) {
 				if (!boundCtx || boundCtx.kind !== card.kind) {
 					throw new ApprovalConflictError(
 						`Approval ${params.decisionId} has no bound action context and requires a fresh request`,

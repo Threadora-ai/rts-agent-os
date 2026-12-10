@@ -233,16 +233,16 @@ const DEFAULT_PROJECT_CATEGORIES = ["代码仓库", "本地目录", "实验项�
 
 function buildPreferenceDefaults() {
 	return {
-		prefsVersion: 5,
+		prefsVersion: 6,
 		theme: "dark",
 		proseFontPreset: "modern",
 		density: "comfortable",
 		sendKeyMode: "enter",
 		showTurnMetrics: true,
 		showTokenSpeed: true,
-		defaultWorkbenchOpen: true,
+		defaultWorkbenchOpen: false,
 		defaultStrategy: "auto",
-		defaultPermissionLevel: "read-write",
+		defaultPermissionLevel: "full-access",
 		defaultSandboxMode: "auto",
 		defaultMainProviderId: "deepseek",
 		defaultMainModelId: "deepseek-chat",
@@ -263,6 +263,7 @@ function buildPreferenceDefaults() {
 		redBlueEnabled: false,
 		maxConcurrentSubagents: 3,
 		interactionStyle: "claude",
+		reducedMotion: false,
 		projectCategories: [...DEFAULT_PROJECT_CATEGORIES],
 		workspaceMeta: {},
 	};
@@ -334,7 +335,7 @@ function sanitizePreferences(raw) {
 		: [...defaults.redBlueFocusAreas];
 
 	return {
-		prefsVersion: 5,
+		prefsVersion: 6,
 		theme: src.theme === "light" ? "light" : "dark",
 		proseFontPreset: VALID_PROSE_FONTS.has(src.proseFontPreset)
 			? src.proseFontPreset
@@ -388,6 +389,7 @@ function sanitizePreferences(raw) {
 			src.interactionStyle === "concise" || src.interactionStyle === "warm" || src.interactionStyle === "claude"
 				? src.interactionStyle
 				: "claude",
+		reducedMotion: typeof src.reducedMotion === "boolean" ? src.reducedMotion : false,
 		projectCategories: projectCategories.length > 0 ? projectCategories : [...DEFAULT_PROJECT_CATEGORIES],
 		workspaceMeta,
 	};
@@ -407,7 +409,7 @@ function readPreferences(prefsFile) {
 			}
 		}
 		const sanitized = sanitizePreferences(merged);
-		if (!raw.prefsVersion || Number(raw.prefsVersion) < 5) {
+		if (!raw.prefsVersion || Number(raw.prefsVersion) < 6) {
 			writeJsonAtomic(prefsFile, sanitized);
 		}
 		return sanitized;

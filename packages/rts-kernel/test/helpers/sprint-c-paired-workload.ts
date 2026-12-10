@@ -381,6 +381,6 @@ export async function pairedWorkload(root: string) {
 		id: row.id,
 		kind: row.kind,
 		baseline: bill(row.baseline, 1402, encoding.medianCheckMs.baseline),
-		current: bill(row.current, 703, encoding.medianCheckMs.current),
+		current: bill(row.current, 783, encoding.medianCheckMs.current),
 	}));
 }

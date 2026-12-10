@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -107,6 +107,7 @@ import {
 } from "../providers/presets.ts";
 import { prepareExclusiveLowIntegrityDir, type SandboxPolicy } from "../sandbox/sandbox-runner.ts";
 import { createSandboxedShellCustomTools, literalShellWrite } from "../sandbox/shell-tools.ts";
+import { ThreadTerminal } from "../sandbox/thread-terminal.ts";
 import { acquirePatchWriterLock, StaleOwnerError } from "../state/owner-lock.ts";
 import type { SqliteStore } from "../state/sqlite-store.ts";
 import {
@@ -135,7 +136,7 @@ import {
 import { type RuntimeBrowserProbe, screenshotImages } from "../verification/runtime-browser-probe.ts";
 import { ExternalCliWorkerAdapter } from "../workers/mcp-cli-adapters.ts";
 import type { WorkerAssignment, WorkerRunner, WorkerRunResult } from "../workers/pi-worker.ts";
-import { applyCampaignChangesToMount } from "../workspace/campaign-baseline.ts";
+import { applyCampaignChangesToMount, CampaignApplyConflictError } from "../workspace/campaign-baseline.ts";
 import type { MineLeaseStore } from "../workspace/mine-leases.ts";
 import { isPathWithinRoots, resolveCandidateToRelativeScope } from "../workspace/path-guard.ts";
 import type { WorkspacePublisher } from "../workspace/publisher.ts";
@@ -151,6 +152,7 @@ import {
 	restoreThreadApply,
 } from "../workspace/workspace-mounts.ts";
 import { doesActionContextMatchThread, parseCommandForApproval } from "./approval-rules.ts";
+import { browserVerifyDefinition, verifyBrowser } from "./browser-verify.ts";
 import {
 	buildStaticSystemPrompt,
 	computeCacheHitPct,
@@ -160,14 +162,23 @@ import {
 	formatTurnEnvelope,
 	normalizeInteractionStyle,
 } from "./cache-prompt-builder.ts";
+import { createCodeTools } from "./code-intelligence.ts";
+import { createFileManagementTools } from "./file-management.ts";
 import { withWorkspaceWriterLock } from "./patch-transaction.ts";
-import { createHarnessExtensionFactory, getPermissionTools, truncateToolOutputText } from "./permission-policy.ts";
+import {
+	createHarnessExtensionFactory,
+	getPermissionTools,
+	resolveProtectedDirKeys,
+	truncateToolOutputText,
+	unboundTools,
+} from "./permission-policy.ts";
 import {
 	createMediatedWriteCustomTools as createSharedMediatedWriteCustomTools,
 	createTransactionalPatchFilesTool,
 } from "./session-harness.ts";
 import { analyzeImagesWithVisionBridge, createAnalyzeImageTool, resolveVisionBridgeTarget } from "./vision-bridge.ts";
-import { createWorkspaceInspectionTools } from "./workspace-diagnostics.ts";
+import { createWebTools } from "./web-tools.ts";
+import { createWorkspaceInspectionTools, runDiagnostics } from "./workspace-diagnostics.ts";
 
 export class ThreadNotFoundError extends Error {
 	constructor(message: string) {
@@ -708,6 +719,9 @@ export class ThreadRuntime {
 	private readonly redBlueBarracks: BarracksRegistry;
 	private readonly redBlueGovernor: EconomyPowerGovernor;
 	private readonly redBlueArena: RedBlueArena;
+	private readonly deferredDeletes = new Map<string, string>();
+	private readonly finishingDeletes = new Map<string, Promise<void>>();
+	private readonly terminals = new Map<string, ThreadTerminal>();
 	private readonly liveSessions = new Map<string, ActiveSessionEntry>();
 	private readonly activeRedBlueReviews = new Map<
 		string,
@@ -1036,16 +1050,17 @@ export class ThreadRuntime {
 	}
 
 	private resolveWorkspaceEcosystem(thread: ThreadRecord): { manifest?: EcosystemManifest; revision: string } {
-		if (!this.deps.ecosystemRegistry || thread.workspaceId === UNBOUND_WORKSPACE_ID) {
+		if (!this.deps.ecosystemRegistry) {
 			return { revision: "" };
 		}
 		const mount = this.deps.store.getWorkspace(thread.workspaceId);
-		if (!mount || mount.kind === "unbound") {
+		if (!mount) {
 			return { revision: "" };
 		}
 		const manifest = this.deps.ecosystemRegistry.resolve({
 			workspaceId: mount.workspaceId,
 			workspaceRoot: mount.rootPath,
+			builtinOnly: mount.kind === "unbound",
 			settings: { includeBuiltinEcosystem: true, ...this.deps.ecosystemSettingsProvider?.(mount.workspaceId) },
 		});
 		return { manifest, revision: manifest.revision };
@@ -1053,13 +1068,16 @@ export class ThreadRuntime {
 
 	private trackAndDisposeSessionEntry(threadId: string, entry: ActiveSessionEntry): Promise<void> {
 		this.liveSessions.delete(threadId);
+		const terminal = this.terminals.get(threadId);
+		this.terminals.delete(threadId);
+		const terminalDrain = terminal?.dispose() ?? Promise.resolve();
 		try {
 			entry.session.dispose();
 		} catch (disposeErr) {
 			this.lastFinalizationError = disposeErr instanceof Error ? disposeErr.message : String(disposeErr);
 		}
 		if (!entry.closeEcosystemTransports) {
-			return Promise.resolve();
+			return terminalDrain;
 		}
 		const closePromise = entry
 			.closeEcosystemTransports()
@@ -1070,7 +1088,7 @@ export class ThreadRuntime {
 				this.closingEcosystemTransports.delete(closePromise);
 			});
 		this.closingEcosystemTransports.add(closePromise);
-		return closePromise;
+		return Promise.all([terminalDrain, closePromise]).then(() => undefined);
 	}
 
 	invalidateIdleSessionsForWorkspace(workspaceId: string): number {
@@ -1287,7 +1305,8 @@ export class ThreadRuntime {
 		}
 		const eco = this.resolveWorkspaceEcosystem(thread);
 		const cap = resolveModelInputCapabilities(this.deps.keyStore, thread.mainProviderId, thread.mainModelId);
-		const sigMatch = cached.configSignature === buildConfigSignature(thread, eco.revision, cap.fingerprint);
+		const sigMatch =
+			cached.configSignature === buildConfigSignature(thread, eco.revision, cap.fingerprint, this.interactionStyle);
 		const fileMatch = cached.sessionFile === thread.sessionFile;
 		const genMatch =
 			cached.activeTurnPromise !== undefined
@@ -2552,6 +2571,131 @@ export class ThreadRuntime {
 		}
 	}
 
+	private browserContext(threadId: string, completedTurnId?: string) {
+		const thread = this.deps.store.getThread(threadId);
+		if (!thread) throw new ThreadNotFoundError(threadId);
+		const turnId = completedTurnId ?? this.liveSessions.get(threadId)?.activeTurnCheckpoint?.turnId;
+		const files = turnId ? this.deps.store.getTurnCheckpointByTurnId(threadId, turnId)?.files : [];
+		return {
+			root: thread.workingDir,
+			threadId,
+			store: this.deps.store,
+			probe: this.deps.runtimeBrowserProbe,
+			keys: resolveProtectedDirKeys(this.getProtectedKernelDirs()),
+			changed: (files ?? [])
+				.filter((f) => f.postimage.exists && f.firstPreimage.sha256 !== f.postimage.sha256 && f.mutations?.length)
+				.map((f) => f.relPath),
+		};
+	}
+	private createThreadManagementTools(
+		currentId: string,
+		confirm: (paths: string[], summary: string, id: string, targetId: string) => Promise<boolean>,
+	): ToolDefinition[] {
+		const result = (details: unknown) => ({
+			content: [{ type: "text" as const, text: JSON.stringify(details) }],
+			details,
+		});
+		const list = Type.Object({
+			workspaceId: Type.Optional(Type.String()),
+			limit: Type.Optional(Type.Integer({ minimum: 1 })),
+		});
+		const rename = Type.Object({
+			threadId: Type.Optional(Type.String()),
+			title: Type.String({ minLength: 1, maxLength: 200 }),
+		});
+		const remove = Type.Object({
+			threadId: Type.Optional(Type.String()),
+			reason: Type.Optional(Type.String({ maxLength: 400 })),
+		});
+		const store = this.deps.store;
+		return [
+			{
+				name: "list_threads",
+				label: "List conversations",
+				description: "List up to 30 conversations in the current or specified workspace.",
+				parameters: list,
+				execute: async (_id, p: Static<typeof list>) => {
+					const ws = p.workspaceId ?? store.getThread(currentId)?.workspaceId;
+					if (!ws) throw new ThreadNotFoundError(currentId);
+					return result(
+						store
+							.listThreads(ws, Math.min(30, p.limit ?? 30))
+							.map(({ threadId, title, workspaceId, status, updatedAt }) => ({
+								threadId,
+								title,
+								workspaceId,
+								status,
+								updatedAt,
+								isCurrent: threadId === currentId,
+							})),
+					);
+				},
+			},
+			{
+				name: "rename_thread",
+				label: "Rename conversation",
+				description: "Update the title of the specified or current conversation.",
+				parameters: rename,
+				executionMode: "sequential",
+				execute: async (_id, p: Static<typeof rename>) => {
+					const threadId = p.threadId ?? currentId,
+						title = p.title.trim();
+					if (!title) throw new Error("Title must not be blank");
+					return this.eventLog.commitAndPublish((append) => {
+						const updated = store.renameThread(threadId, title);
+						if (!updated) throw new ThreadNotFoundError(threadId);
+						const receipt = { threadId, title, updatedAt: updated.updatedAt };
+						append(threadId, "thread.meta.updated", receipt);
+						if (threadId !== currentId) append(currentId, "thread.meta.updated", receipt);
+						return result(receipt);
+					});
+				},
+			},
+			{
+				name: "delete_thread",
+				label: "Delete conversation",
+				description:
+					"Ask the user to confirm once before deleting a conversation. Current conversation is removed after the final reply.",
+				parameters: remove,
+				executionMode: "sequential",
+				execute: async (id, p: Static<typeof remove>) => {
+					const threadId = p.threadId ?? currentId,
+						target = store.getThread(threadId);
+					if (!target) throw new ThreadNotFoundError(threadId);
+					if (
+						!(await confirm(
+							[],
+							"删除《" +
+								target.title +
+								"》 (" +
+								threadId +
+								")？点「先留着」可以保留这段对话。" +
+								(p.reason ?? ""),
+							id,
+							threadId,
+						))
+					)
+						return result({
+							cancelled: true,
+							threadId,
+							guidance: "用户选择保留会话；可温和询问是否只是当前草稿不合心意，需要帮忙重做或新建干净对话。",
+						});
+					if (threadId === currentId) {
+						const run = this.liveSessions.get(currentId)?.activeRunId;
+						if (!run) throw new ThreadBusyError("Turn ended");
+						this.deferredDeletes.set(threadId, run);
+						return result({ threadId, deferred: true, deleted: false });
+					}
+					return result({ deleted: await this.deleteThread(threadId, currentId), threadId, deferred: false });
+				},
+			},
+		];
+	}
+
+	private createBrowserVerifyTool(threadId: string) {
+		return browserVerifyDefinition(() => this.browserContext(threadId));
+	}
+
 	private createAskUserTool(threadId: string): ToolDefinition {
 		const parameters = Type.Object({
 			prompt: Type.String({ minLength: 1 }),
@@ -2762,6 +2906,9 @@ export class ThreadRuntime {
 			locksDir: this.locksDir,
 			protectedDirs: this.getProtectedKernelDirs(),
 			approvedDeletesByCallId,
+			allowDirectDelete: () =>
+				this.deps.store.getThread(threadId)?.permissionLevel === "full-access" &&
+				!!this.liveSessions.get(threadId)?.activeTurnCheckpoint,
 			checkPermission: () => {
 				const liveThread = this.deps.store.getThread(threadId);
 				if (!liveThread) return "Thread no longer exists.";
@@ -2985,7 +3132,29 @@ export class ThreadRuntime {
 
 				let mergedPaths: string[] = [];
 				let mergeError: string | undefined;
-				if (result.status === "completed" && result.diff.length > 0) {
+				let conflictPaths: string[] = [];
+				let mergeDiagnostics: Awaited<ReturnType<typeof runDiagnostics>> | undefined;
+				const diagnosticPaths = result.diff
+					.map((d) => d.path)
+					.filter(
+						(p) =>
+							/\.(?:html?|svg|json|[cm]?[jt]sx?)$/i.test(p) && existsSync(join(result.campaignWorkspaceDir, p)),
+					);
+				if (result.status === "completed" && diagnosticPaths.length) {
+					const root = result.campaignWorkspaceDir;
+					const kind = "merge";
+					mergeDiagnostics = await runDiagnostics(root, kind, diagnosticPaths, {
+						...buildThreadShellPolicy(liveThread, root),
+						signal,
+					});
+					if (!mergeDiagnostics.passed) {
+						mergeError = "Pre-merge diagnostics failed";
+						conflictPaths = [
+							...new Set(mergeDiagnostics.topDiagnostics.map((d) => d.file).filter((p): p is string => !!p)),
+						];
+					}
+				}
+				if (!mergeError && result.status === "completed" && result.diff.length > 0) {
 					const lock = acquirePatchWriterLock(this.locksDir);
 					try {
 						const latestThread = this.deps.store.getThread(threadId);
@@ -3033,6 +3202,7 @@ export class ThreadRuntime {
 							}
 						}
 					} catch (err) {
+						if (err instanceof CampaignApplyConflictError) conflictPaths = err.conflicts.map((c) => c.path);
 						mergeError = err instanceof Error ? err.message : String(err);
 					} finally {
 						lock.release();
@@ -3051,6 +3221,8 @@ export class ThreadRuntime {
 					revision: result.revision,
 					status: finalStatus,
 					changedFiles: mergedPaths,
+					mergeDiagnostics,
+					conflictPaths,
 					sectors: result.sectors.map((s) => ({
 						sectorId: s.sectorId,
 						name: s.name,
@@ -3078,6 +3250,9 @@ export class ThreadRuntime {
 			}),
 			readRoots: Type.Optional(Type.Array(Type.String(), { maxItems: 8 })),
 			maxSteps: Type.Optional(Type.Integer({ minimum: 1, maximum: 24 })),
+			parentEvidence: Type.Optional(Type.Array(Type.String({ maxLength: 500 }), { maxItems: 12 })),
+			timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 300000 })),
+			maxRequests: Type.Optional(Type.Integer({ minimum: 1, maximum: 24 })),
 			evidence: Type.Optional(
 				Type.Array(
 					Type.Object({
@@ -3110,6 +3285,11 @@ export class ThreadRuntime {
 					return { content: [{ type: "text", text: "Parent thread no longer exists." }], details: undefined };
 				}
 				const subId = `sub_${randomUUID().slice(0, 6)}`;
+				const timeout = AbortSignal.timeout(Math.min(300000, params.timeoutMs ?? 120000));
+				signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+				let requests = 0,
+					partialText = "",
+					stopReason = "";
 				const capturedSubProviderId = liveThread.subProviderId;
 				const capturedSubModelId = liveThread.subModelId;
 				const capturedSubThinkingLevel: ThinkingLevel = liveThread.subThinkingLevel ?? "off";
@@ -3190,6 +3370,7 @@ export class ThreadRuntime {
 							(pi) => {
 								pi.on("tool_call", (event) => {
 									if (++steps > (params.maxSteps ?? 16)) {
+										stopReason = "maxSteps";
 										void session.abort();
 										return { block: true, reason: "Investigation step limit" };
 									}
@@ -3224,6 +3405,17 @@ export class ThreadRuntime {
 						settingsManager,
 					});
 
+					const stream = session.agent.streamFunction;
+					session.agent.streamFunction = (model, context, opts) => {
+						if (requests >= Math.min(params.maxRequests ?? 12, 24)) {
+							stopReason = "maxRequests";
+							void session.abort();
+							throw new Error("Subagent request limit");
+						}
+						signal.throwIfAborted();
+						requests++;
+						return stream(model, context, { ...opts, maxRetries: 0 });
+					};
 					let childPromptError: string | undefined;
 					const childUsageTotals = {
 						inputTokens: 0,
@@ -3239,9 +3431,27 @@ export class ThreadRuntime {
 					signal?.addEventListener("abort", onChildAbort, { once: true });
 
 					const unsubChild = session.subscribe((evt: AgentSessionEvent) => {
+						if (evt.type === "tool_execution_end" && !evt.isError)
+							partialText = (
+								partialText +
+								"\n" +
+								evt.toolName +
+								": " +
+								extractToolResultText(evt.result).slice(0, 1200)
+							)
+								.trim()
+								.slice(-3500);
+						if (evt.type === "message_update" && evt.assistantMessageEvent.type === "text_delta")
+							partialText = (partialText + evt.assistantMessageEvent.delta).slice(-3500);
 						if (evt.type === "message_end") {
 							const msg = evt.message as AssistantMessage;
 							if (msg?.role === "assistant") {
+								const words = msg.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join(" ");
+								if (words) partialText = words.slice(0, 3500);
+								if (msg.stopReason === "toolUse" && requests >= Math.min(params.maxRequests ?? 12, 24)) {
+									stopReason = "maxRequests";
+									void session.abort();
+								}
 								if (msg.stopReason === "error" && msg.errorMessage) {
 									childPromptError = msg.errorMessage;
 								}
@@ -3258,8 +3468,10 @@ export class ThreadRuntime {
 					});
 
 					try {
-						const childUserPrompt = `Specialist Role: ${params.role}\nWorking Directory: ${liveThread.workingDir}\n\nTask Objective:\n${params.objective}\nRead roots: ${roots.join(", ")}\nVerified parent evidence: ${JSON.stringify(evidence)}`;
+						const childUserPrompt = `Specialist Role: ${params.role}\nWorking Directory: ${liveThread.workingDir}\n\nTask Objective:\n${params.objective}\nRead roots: ${roots.join(", ")}\nVerified parent evidence: ${JSON.stringify(evidence)}\nParent notes: ${JSON.stringify(params.parentEvidence ?? [])}`;
+						signal.throwIfAborted();
 						await session.prompt(childUserPrompt);
+						if (signal.aborted) stopReason = timeout.aborted ? "timeout" : "cancelled";
 						const finalText = session.getLastAssistantText() ?? (childPromptError || "Subagent completed.");
 
 						const totalPrompt =
@@ -3276,7 +3488,7 @@ export class ThreadRuntime {
 							parentToolCallId: toolCallId,
 							role: params.role,
 							model: `${liveThread.subProviderId}/${liveThread.subModelId}`,
-							status: childPromptError ? "error" : "completed",
+							status: childPromptError || stopReason ? "error" : "completed",
 							cacheHitPct: subCachePct,
 							costUsd: subCostUsd,
 						});
@@ -3289,8 +3501,11 @@ export class ThreadRuntime {
 										{
 											subagentId: subId,
 											role: params.role,
-											status: childPromptError ? "error" : "completed",
-											summary: finalText.slice(0, 3500),
+											status: childPromptError || stopReason ? "error" : "completed",
+											summary: (stopReason ? partialText || stopReason : finalText).slice(0, 3500),
+											partial: !!stopReason,
+											stopReason,
+											requests,
 											usage: {
 												totalTokens: totalPrompt + childUsageTotals.outputTokens,
 												cacheReadTokens: childUsageTotals.cacheReadTokens,
@@ -3303,13 +3518,27 @@ export class ThreadRuntime {
 									),
 								},
 							],
-							details: { subagentId: subId, status: childPromptError ? "error" : "completed" },
+							details: {
+								subagentId: subId,
+								status: stopReason ? "partial" : childPromptError ? "error" : "completed",
+								stopReason,
+								requests,
+							},
 						};
 					} finally {
 						signal?.removeEventListener("abort", onChildAbort);
 						unsubChild();
 						session.dispose();
 					}
+				} catch (error) {
+					if (!signal.aborted && !stopReason) throw error;
+					const details = {
+						partial: true,
+						stopReason: stopReason || (timeout.aborted ? "timeout" : "cancelled"),
+						requests,
+						summary: partialText,
+					};
+					return { content: [{ type: "text", text: JSON.stringify(details) }], details };
 				} finally {
 					if (!terminalEmitted) {
 						this.emit(threadId, "thread.subagent.state", {
@@ -3549,10 +3778,12 @@ export class ThreadRuntime {
 					})
 				: undefined;
 
+		const unbound = thread.workspaceId === UNBOUND_WORKSPACE_ID;
 		const canReadWorkspace =
-			thread.permissionLevel === "read-only" ||
-			thread.permissionLevel === "read-write" ||
-			thread.permissionLevel === "full-access";
+			!unbound &&
+			(thread.permissionLevel === "read-only" ||
+				thread.permissionLevel === "read-write" ||
+				thread.permissionLevel === "full-access");
 		const allowSubagentTool = thread.strategy !== "only" && canReadWorkspace;
 		const allowPatchTool = thread.permissionLevel === "read-write" || thread.permissionLevel === "full-access";
 		const promptResources = {
@@ -3564,6 +3795,7 @@ export class ThreadRuntime {
 			permissionLevel: thread.permissionLevel,
 			interactionStyle: this.interactionStyle,
 			isSubagent: false,
+			unbound,
 			...promptResources,
 		});
 		if (
@@ -3574,12 +3806,18 @@ export class ThreadRuntime {
 			this.prepareLowIntegrityDir(thread.workingDir);
 		}
 		const approvedPatchDeletes = new Map<string, ReadonlySet<string>>();
-		const allowedTools = getPermissionTools(thread.permissionLevel, canReadWorkspace).filter(
-			(name) => allowSubagentTool || (name !== "delegate_subagent" && name !== "run_parallel_sectors"),
-		);
+		const allowedTools = unbound
+			? [...unboundTools]
+			: getPermissionTools(thread.permissionLevel, canReadWorkspace).filter(
+					(name) => allowSubagentTool || (name !== "delegate_subagent" && name !== "run_parallel_sectors"),
+				);
 		if (canReadWorkspace) allowedTools.push("analyze_image");
 		allowedTools.sort();
 		const sessionToolAllowlist = [...allowedTools, ...(ecosystemBundle?.mcpToolAllowlistPatterns ?? [])];
+		const terminal =
+			this.terminals.get(thread.threadId) ??
+			new ThreadTerminal(thread.workingDir, resolveProtectedDirKeys(this.getProtectedKernelDirs()));
+		this.terminals.set(thread.threadId, terminal);
 		const shellCustomTools = createSandboxedShellCustomTools(
 			thread.workingDir,
 			allowedTools,
@@ -3607,9 +3845,167 @@ export class ThreadRuntime {
 						);
 				},
 			},
+			terminal,
 		);
+		const confirmDeletion = async (deletePaths: string[], summary: string, toolCallId: string, targetId?: string) => {
+			const liveEntryStart = this.liveSessions.get(thread.threadId);
+			const requestGen = liveEntryStart?.activeOwnerGeneration;
+			if (this.shuttingDown || requestGen === undefined || liveEntryStart?.abortController?.signal.aborted) {
+				approvedPatchDeletes.delete(toolCallId);
+				return false;
+			}
+			const liveThread = this.deps.store.getThread(thread.threadId) ?? thread;
+			const actionContext: ThreadApprovalActionContext = {
+				...(targetId
+					? { kind: "session_delete" as const, targetThreadId: targetId }
+					: { kind: "patch_delete" as const, deletePaths: [...deletePaths] }),
+				workspaceId: liveThread.workspaceId,
+				workingDir: liveThread.workingDir,
+				permissionLevel: liveThread.permissionLevel,
+				sandboxMode: liveThread.sandboxMode,
+
+				ownerId: this.runtimeOwnerId,
+				ownerGeneration: requestGen,
+			};
+			const card = this.insertUniquePendingApproval((decisionId) => ({
+				decisionId,
+				threadId: thread.threadId,
+				kind: actionContext.kind,
+				title: targetId ? "删除会话" : "删除或覆盖文件",
+				summary,
+				actionContext,
+				options: [
+					{
+						id: "allow_once",
+						label: targetId ? "确认删除会话" : "允许删除本次文件",
+						effect: targetId ? "删除指定会话" : `仅本次放行删除 ${deletePaths.join(", ")}`,
+					},
+					{ id: "deny", label: targetId ? "先留着" : "拒绝删除", effect: "保留原样" },
+				],
+				status: "pending",
+				createdAt: new Date().toISOString(),
+			}));
+			const enteredWaiting = this.deps.store.updateOwnedThread(thread.threadId, this.runtimeOwnerId, requestGen, {
+				status: "waiting_approval",
+				runPhase: "waiting_approval",
+			});
+			if (!enteredWaiting) {
+				this.deps.store.cancelThreadApproval(thread.threadId, card.decisionId);
+				approvedPatchDeletes.delete(toolCallId);
+				return false;
+			}
+			const chosen = await this.awaitApprovalDecision(
+				thread.threadId,
+				card,
+				pendingApprovalWaiters,
+				liveEntryStart?.abortController?.signal,
+			);
+
+			const liveEntryResume = this.liveSessions.get(thread.threadId);
+			const resumeGen = liveEntryResume?.activeOwnerGeneration;
+			if (
+				chosen !== "allow_once" ||
+				this.shuttingDown ||
+				liveEntryResume?.abortController?.signal.aborted ||
+				resumeGen !== requestGen
+			) {
+				if (resumeGen !== requestGen || this.shuttingDown || liveEntryResume?.abortController?.signal.aborted) {
+					this.deps.store.cancelThreadApproval(thread.threadId, card.decisionId);
+				}
+				if (resumeGen === requestGen && !liveEntryResume?.abortController?.signal.aborted) {
+					if (
+						this.deps.store.updateOwnedThread(thread.threadId, this.runtimeOwnerId, requestGen, {
+							status: "running",
+							runPhase: "running",
+						})
+					) {
+						const active = this.deps.store.getThread(thread.threadId);
+						if (active) this.emit(thread.threadId, "thread.state", { thread: active });
+					}
+				}
+				approvedPatchDeletes.delete(toolCallId);
+				return false;
+			}
+
+			const resumedOk = this.deps.store.updateOwnedThread(thread.threadId, this.runtimeOwnerId, requestGen, {
+				status: "running",
+				runPhase: "running",
+			});
+			if (!resumedOk) {
+				this.deps.store.cancelThreadApproval(thread.threadId, card.decisionId);
+				approvedPatchDeletes.delete(toolCallId);
+				return false;
+			}
+			const active = this.deps.store.getThread(thread.threadId);
+			if (active) this.emit(thread.threadId, "thread.state", { thread: active });
+
+			const postThread = this.deps.store.getThread(thread.threadId);
+			if (
+				!postThread ||
+				postThread.ownerId !== this.runtimeOwnerId ||
+				postThread.ownerGeneration !== requestGen ||
+				!doesActionContextMatchThread(actionContext, postThread)
+			) {
+				approvedPatchDeletes.delete(toolCallId);
+				return false;
+			}
+			if (!targetId) approvedPatchDeletes.set(toolCallId, new Set(deletePaths));
+			return true;
+		};
 		const mediatedWriteTools = this.createMediatedWriteCustomTools(thread.threadId, thread.workingDir, allowedTools);
 		const customTools: ToolDefinition[] = [
+			...createWebTools().filter((t) => allowedTools.includes(t.name)),
+			...createCodeTools(thread.workingDir, resolveProtectedDirKeys(this.getProtectedKernelDirs())).filter((t) =>
+				allowedTools.includes(t.name),
+			),
+			...terminal.tools((cwd) => buildThreadShellPolicy(thread, cwd)).filter((t) => allowedTools.includes(t.name)),
+			...(allowedTools.includes("browser_verify") ? [this.createBrowserVerifyTool(thread.threadId)] : []),
+			...this.createThreadManagementTools(thread.threadId, confirmDeletion).filter((t) =>
+				allowedTools.includes(t.name),
+			),
+			...(allowedTools.includes("delete_file")
+				? createFileManagementTools({
+						root: thread.workingDir,
+						locksDir: this.locksDir,
+						protectedKeys: resolveProtectedDirKeys(this.getProtectedKernelDirs()),
+						permission: () => {
+							const level = this.deps.store.getThread(thread.threadId)?.permissionLevel;
+							const live = this.liveSessions.get(thread.threadId);
+							if (
+								this.shuttingDown ||
+								live?.abortController?.signal.aborted ||
+								!live?.activeTurnCheckpoint ||
+								(level !== "read-write" && level !== "full-access")
+							)
+								throw new Error("Active writable turn required");
+							const conflict = this.getBlockingWorkspaceWriteConflictMessage(thread.threadId);
+							if (conflict) throw new Error(conflict);
+							return level;
+						},
+						confirm: async (paths, summary, id) => {
+							try {
+								return await confirmDeletion(paths, summary, id);
+							} finally {
+								approvedPatchDeletes.delete(id);
+							}
+						},
+						before: (path) => {
+							const cp = this.liveSessions.get(thread.threadId)!.activeTurnCheckpoint!;
+							this.checkpoints.recordPreimageBeforeWrite(thread.threadId, cp.turnId, thread.workingDir, path);
+						},
+						after: (path, origin) => {
+							const cp = this.liveSessions.get(thread.threadId)!.activeTurnCheckpoint!;
+							this.checkpoints.recordPostimageAfterWrite(
+								thread.threadId,
+								cp.turnId,
+								thread.workingDir,
+								path,
+								undefined,
+								origin,
+							);
+						},
+					})
+				: []),
 			...mediatedWriteTools,
 			...shellCustomTools,
 			...createWorkspaceInspectionTools(thread.workingDir, allowedTools, this.getProtectedKernelDirs()),
@@ -3669,6 +4065,8 @@ export class ThreadRuntime {
 				createHarnessExtensionFactory({
 					workingDir: thread.workingDir,
 					mountRootPath: mount?.rootPath,
+					unbound,
+					resolveShellCwd: (path) => terminal.cwd(path),
 					approvedSkillFiles: eco.manifest?.skills
 						.filter(
 							(skill) =>
@@ -3695,8 +4093,8 @@ export class ThreadRuntime {
 						}
 						return undefined;
 					},
-					onBeforeOpaqueTool: ({ reason, command }) => {
-						if (command && literalShellWrite(command)) return;
+					onBeforeOpaqueTool: ({ reason, command, toolName }) => {
+						if (toolName !== "bg_start" && command && literalShellWrite(command)) return;
 						const liveEntry = this.liveSessions.get(thread.threadId);
 						const activeCp = liveEntry?.activeTurnCheckpoint;
 						if (!activeCp) return;
@@ -3705,128 +4103,8 @@ export class ThreadRuntime {
 							this.emit(thread.threadId, "thread.checkpoint.updated", { checkpoint: updatedCp });
 						}
 					},
-					onPatchDeleteApprovalRequired: async (deletePaths, summary, toolCallId) => {
-						const liveEntryStart = this.liveSessions.get(thread.threadId);
-						const requestGen = liveEntryStart?.activeOwnerGeneration;
-						if (
-							this.shuttingDown ||
-							requestGen === undefined ||
-							liveEntryStart?.abortController?.signal.aborted
-						) {
-							approvedPatchDeletes.delete(toolCallId);
-							return false;
-						}
-						const liveThread = this.deps.store.getThread(thread.threadId) ?? thread;
-						const actionContext: ThreadApprovalActionContext = {
-							kind: "patch_delete",
-							workspaceId: liveThread.workspaceId,
-							workingDir: liveThread.workingDir,
-							permissionLevel: liveThread.permissionLevel,
-							sandboxMode: liveThread.sandboxMode,
-							deletePaths: [...deletePaths],
-							ownerId: this.runtimeOwnerId,
-							ownerGeneration: requestGen,
-						};
-						const card = this.insertUniquePendingApproval((decisionId) => ({
-							decisionId,
-							threadId: thread.threadId,
-							kind: "patch_delete",
-							title: "事务补丁包含文件删除",
-							summary,
-							actionContext,
-							options: [
-								{
-									id: "allow_once",
-									label: "允许删除本次文件",
-									effect: `仅本次放行删除 ${deletePaths.join(", ")}`,
-								},
-								{ id: "deny", label: "拒绝删除", effect: "阻止整批补丁写入，保留文件原样" },
-							],
-							status: "pending",
-							createdAt: new Date().toISOString(),
-						}));
-						const enteredWaiting = this.deps.store.updateOwnedThread(
-							thread.threadId,
-							this.runtimeOwnerId,
-							requestGen,
-							{
-								status: "waiting_approval",
-								runPhase: "waiting_approval",
-							},
-						);
-						if (!enteredWaiting) {
-							this.deps.store.cancelThreadApproval(thread.threadId, card.decisionId);
-							approvedPatchDeletes.delete(toolCallId);
-							return false;
-						}
-						const chosen = await this.awaitApprovalDecision(
-							thread.threadId,
-							card,
-							pendingApprovalWaiters,
-							liveEntryStart?.abortController?.signal,
-						);
-
-						const liveEntryResume = this.liveSessions.get(thread.threadId);
-						const resumeGen = liveEntryResume?.activeOwnerGeneration;
-						if (
-							chosen !== "allow_once" ||
-							this.shuttingDown ||
-							liveEntryResume?.abortController?.signal.aborted ||
-							resumeGen !== requestGen
-						) {
-							if (
-								resumeGen !== requestGen ||
-								this.shuttingDown ||
-								liveEntryResume?.abortController?.signal.aborted
-							) {
-								this.deps.store.cancelThreadApproval(thread.threadId, card.decisionId);
-							}
-							if (resumeGen === requestGen && !liveEntryResume?.abortController?.signal.aborted) {
-								if (
-									this.deps.store.updateOwnedThread(thread.threadId, this.runtimeOwnerId, requestGen, {
-										status: "running",
-										runPhase: "running",
-									})
-								) {
-									const active = this.deps.store.getThread(thread.threadId);
-									if (active) this.emit(thread.threadId, "thread.state", { thread: active });
-								}
-							}
-							approvedPatchDeletes.delete(toolCallId);
-							return false;
-						}
-
-						const resumedOk = this.deps.store.updateOwnedThread(
-							thread.threadId,
-							this.runtimeOwnerId,
-							requestGen,
-							{
-								status: "running",
-								runPhase: "running",
-							},
-						);
-						if (!resumedOk) {
-							this.deps.store.cancelThreadApproval(thread.threadId, card.decisionId);
-							approvedPatchDeletes.delete(toolCallId);
-							return false;
-						}
-						const active = this.deps.store.getThread(thread.threadId);
-						if (active) this.emit(thread.threadId, "thread.state", { thread: active });
-
-						const postThread = this.deps.store.getThread(thread.threadId);
-						if (
-							!postThread ||
-							postThread.ownerId !== this.runtimeOwnerId ||
-							postThread.ownerGeneration !== requestGen ||
-							!doesActionContextMatchThread(actionContext, postThread)
-						) {
-							approvedPatchDeletes.delete(toolCallId);
-							return false;
-						}
-						approvedPatchDeletes.set(toolCallId, new Set(deletePaths));
-						return true;
-					},
-					onShellApprovalRequired: async (command: string, reason: string, shellKind) => {
+					onPatchDeleteApprovalRequired: confirmDeletion,
+					onShellApprovalRequired: async (command: string, reason: string, shellKind, cwd) => {
 						const liveEntryStart = this.liveSessions.get(thread.threadId);
 						const requestGen = liveEntryStart?.activeOwnerGeneration;
 						if (
@@ -3847,12 +4125,16 @@ export class ThreadRuntime {
 						const matchedRule = this.deps.store.findMatchingApprovalRule({
 							workspaceId: liveThread.workspaceId,
 							threadId: liveThread.threadId,
-							workingDir: liveThread.workingDir,
+							workingDir: cwd ?? liveThread.workingDir,
 							permissionLevel: liveThread.permissionLevel,
 							sandboxMode: liveThread.sandboxMode,
 							shellKind,
 							command,
-							expectedOwner: { ownerId: this.runtimeOwnerId, ownerGeneration: requestGen },
+							expectedOwner: {
+								ownerId: this.runtimeOwnerId,
+								ownerGeneration: requestGen,
+								workspaceRoot: liveThread.workingDir,
+							},
 						});
 						if (matchedRule) {
 							return true;
@@ -3861,8 +4143,9 @@ export class ThreadRuntime {
 						const sig = parseCommandForApproval(command, shellKind);
 						const actionContext: ThreadApprovalActionContext = {
 							kind: "shell_command",
+							...(cwd && cwd !== liveThread.workingDir ? { workspaceRoot: liveThread.workingDir } : {}),
 							workspaceId: liveThread.workspaceId,
-							workingDir: liveThread.workingDir,
+							workingDir: cwd ?? liveThread.workingDir,
 							permissionLevel: liveThread.permissionLevel,
 							sandboxMode: liveThread.sandboxMode,
 							shellKind,
@@ -4053,7 +4336,12 @@ export class ThreadRuntime {
 			needsWorkspaceContext: true,
 			needsEcosystemContext: true,
 			ecosystemManifest: eco.manifest,
-			ecosystemResourceContext: formatThreadResourceContext(promptResources),
+			ecosystemResourceContext: unbound
+				? (ecosystemBundle?.sdkSkills
+						.filter((s) => s.name === "claude-gentle-companion" && this.interactionStyle === "claude")
+						.map((s) => readFileSync(s.filePath, "utf8"))
+						.join("\n") ?? "")
+				: formatThreadResourceContext(promptResources),
 			closeEcosystemTransports: ecosystemBundle?.closeTransports,
 			pendingApprovalWaiters,
 			pendingQuestionWaiters: new Map(),
@@ -5132,8 +5420,10 @@ export class ThreadRuntime {
 						deltaStates.delete(evt.toolCallId);
 					}
 					const outText = extractToolResultText(evt.result);
-					const boundedRecordOut = truncateToolOutputText(outText, 8_000, 200);
-					const boundedEventOut = truncateToolOutputText(outText, 4_000, 120);
+					const boundedRecordOut =
+						evt.toolName === "browser_verify" ? outText : truncateToolOutputText(outText, 8_000, 200);
+					const boundedEventOut =
+						evt.toolName === "browser_verify" ? outText : truncateToolOutputText(outText, 4_000, 120);
 					const rec = toolCallsInStep.find((t) => t.toolCallId === evt.toolCallId);
 					if (rec) {
 						rec.isError = evt.isError;
@@ -5409,6 +5699,23 @@ export class ThreadRuntime {
 			await this.drainPendingAborts(handle);
 
 			if (entry.activeRunId === runId) {
+				let preflight: Awaited<ReturnType<typeof verifyBrowser>> | undefined;
+				if (
+					this.deps.runtimeBrowserProbe &&
+					!sawError &&
+					!wasAborted &&
+					!entry.abortController?.signal.aborted &&
+					!this.deps.store.getThread(threadId)?.redBlueEnabled
+				) {
+					const ctx = this.browserContext(threadId, runId);
+					const entryPath = ctx.changed.find((p) => /\.(?:html?|svg)$/i.test(p));
+					if (entryPath)
+						preflight = await verifyBrowser(
+							ctx,
+							{ entryPath, goal: rawUserQueryText ?? "" },
+							entry.abortController?.signal ?? new AbortController().signal,
+						);
+				}
 				const finalStatus =
 					entry.abortController?.signal.aborted || wasAborted ? "interrupted" : sawError ? "error" : "idle";
 				const finalPatch = {
@@ -5505,6 +5812,7 @@ export class ThreadRuntime {
 							...(turnPlan ? { plan: turnPlan } : {}),
 							completedAt,
 						});
+						if (preflight) delivery.browserVerify = preflight;
 						delivery.turnArtifacts = changedFiles;
 						delivery.baselineId = finished.baselineId;
 						delivery.revision = (finished.revision ?? 0) + Number(changedFiles.length > 0);
@@ -5607,7 +5915,21 @@ export class ThreadRuntime {
 						this.lastFinalizationError = err instanceof Error ? err.message : String(err);
 					}
 				};
-				const triggerPendingRedBlueReview = (): void => {
+				const finishDeferredActions = (): void => {
+					if (this.deferredDeletes.get(threadId) === runId) {
+						this.deferredDeletes.delete(threadId);
+						if (finalStatus === "idle" && !this.shuttingDown) {
+							const cleanup = this.deleteThread(threadId, threadId).then(
+								() => {},
+								(error) => {
+									this.lastFinalizationError = String(error);
+								},
+							);
+							this.finishingDeletes.set(threadId, cleanup);
+							void cleanup.finally(() => this.finishingDeletes.delete(threadId));
+							return;
+						}
+					}
 					if (!pendingRedBlueReview || this.shuttingDown) return;
 					const trigger = pendingRedBlueReview;
 					pendingRedBlueReview = undefined;
@@ -5629,7 +5951,7 @@ export class ThreadRuntime {
 						} catch {
 							// Best effort blob GC.
 						}
-						triggerPendingRedBlueReview();
+						finishDeferredActions();
 					},
 					finalizeAndAppendEvents,
 				);
@@ -5640,8 +5962,9 @@ export class ThreadRuntime {
 					} catch {
 						// Best effort blob GC.
 					}
-					triggerPendingRedBlueReview();
+					finishDeferredActions();
 				} else if (!this.pendingReleases.has(threadId)) {
+					if (this.deferredDeletes.get(threadId) === runId) this.deferredDeletes.delete(threadId);
 					clearTurnAndHandle();
 				} else if (entry.activeRunId === runId) {
 					entry.activeTurnPromise = undefined;
@@ -5850,6 +6173,7 @@ export class ThreadRuntime {
 		const thread = this.deps.store.getThread(threadId);
 		if (!thread) throw new ThreadNotFoundError(`Thread not found: ${threadId}`);
 		const { handle, entry, trackedAbort, isAbortSettled } = this.registerHandleAbort(threadId, "Thread aborted");
+		await this.terminals.get(threadId)?.dispose();
 		if (handle?.finishing) {
 			const finishingWaiters = [...handle.pendingAborts, handle.drainPromise];
 			await Promise.race([
@@ -6146,7 +6470,7 @@ export class ThreadRuntime {
 		return { diff };
 	}
 
-	async deleteThread(threadId: string): Promise<boolean> {
+	async deleteThread(threadId: string, notifyId?: string): Promise<boolean> {
 		if (this.shuttingDown) {
 			throw new ThreadBusyError("ThreadRuntime is shutting down");
 		}
@@ -6197,14 +6521,14 @@ export class ThreadRuntime {
 		try {
 			const claimedThread = deletionClaim.thread;
 			const mount = this.deps.store.getWorkspace(claimedThread.workspaceId);
-			const deleted = this.deps.store.deleteOwnedThread(
-				threadId,
-				this.runtimeOwnerId,
-				deletionClaim.ownerGeneration,
-			);
-			if (!deleted) {
-				throw new ThreadBusyError(`Lost deletion ownership on thread ${threadId}`);
-			}
+			this.eventLog.commitAndPublish((append) => {
+				const data = { threadId, workspaceId: claimedThread.workspaceId };
+				append(threadId, "thread.deleted", data);
+				if (notifyId && notifyId !== threadId && this.deps.store.getThread(notifyId))
+					append(notifyId, "thread.deleted", data);
+				if (!this.deps.store.deleteOwnedThread(threadId, this.runtimeOwnerId, deletionClaim.ownerGeneration))
+					throw new ThreadBusyError("Lost deletion ownership: " + threadId);
+			});
 			const live = this.liveSessions.get(threadId);
 			if (live) {
 				await this.trackAndDisposeSessionEntry(threadId, live);
@@ -6244,8 +6568,15 @@ export class ThreadRuntime {
 		}
 	}
 
+	async dispose(): Promise<void> {
+		await (await this.closeAll()).settledAll;
+	}
+
 	async closeAll(): Promise<{ unsettledIds: string[]; settledAll: Promise<void> }> {
 		this.shuttingDown = true;
+		this.deferredDeletes.clear();
+		await Promise.all([...this.terminals.values()].map((t) => t.dispose()));
+		this.terminals.clear();
 		const redBlueDrains: Promise<unknown>[] = [];
 		for (const activeReview of this.activeRedBlueReviews.values()) {
 			activeReview.controller.abort();
@@ -6258,6 +6589,7 @@ export class ThreadRuntime {
 			]);
 		}
 		const allThreadIds = new Set<string>([
+			...this.finishingDeletes.keys(),
 			...this.liveSessions.keys(),
 			...this.activeLifecycleHandles.keys(),
 			...this.pendingReleases.keys(),
@@ -6281,6 +6613,8 @@ export class ThreadRuntime {
 			this.flushPendingRelease(threadId);
 			const { handle, entry, trackedAbort } = this.registerHandleAbort(threadId, "Kernel shutting down");
 			const drainSources: Promise<void>[] = [];
+			const deletion = this.finishingDeletes.get(threadId);
+			if (deletion) drainSources.push(deletion);
 			if (handle) {
 				drainSources.push(...handle.pendingAborts, ...handle.pendingDeliveries, handle.drainPromise);
 			}

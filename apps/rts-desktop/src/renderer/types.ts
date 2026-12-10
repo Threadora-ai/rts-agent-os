@@ -482,6 +482,7 @@ export interface DesktopPreferences {
 	redBlueEnabled?: boolean;
 	maxConcurrentSubagents: number;
 	interactionStyle: DesktopInteractionStyle;
+	reducedMotion?: boolean;
 	projectCategories: string[];
 	workspaceMeta: Record<string, WorkspaceMetaEntry>;
 }
@@ -678,6 +679,12 @@ export interface RtsDesktopBridge {
 	deleteThreadAttachment(payload: { threadId: string; attachmentId: string }): Promise<{
 		deleted: boolean;
 		attachmentId: string;
+	}>;
+	readEvidenceImage(imagePath: string): Promise<{
+		ok: boolean;
+		mimeType?: string;
+		dataUrl?: string;
+		error?: string;
 	}>;
 	subscribeThread(threadId: string, afterSeq?: number): Promise<{ ok: boolean }>;
 	unsubscribeThread(): Promise<{ ok: boolean }>;

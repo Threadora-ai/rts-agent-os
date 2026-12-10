@@ -48,6 +48,11 @@ import {
 } from "../utils/format.ts";
 import { extractTurnToolFallbackFiles } from "../utils/artifact-scope.ts";
 import { buildAvailableModelCatalog, resolveSelectableThinkingLevels } from "../utils/model-resolver.ts";
+import {
+	extractBrowserVerifyToolEvidence,
+	extractDeliveryBrowserVerifyEvidence,
+	extractRuntimeVisualEvidence,
+} from "../utils/runtime-evidence.ts";
 import { handleSpotlightMove } from "../utils/spotlight.ts";
 import { AskUserCard } from "./AskUserCard.tsx";
 import { Composer } from "./Composer.tsx";
@@ -73,8 +78,17 @@ import {
 } from "./Icons.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { ModelSelector } from "./ModelSelector.tsx";
+import { RuntimeEvidenceGallery } from "./RuntimeEvidenceGallery.tsx";
 import { SmoothCollapse } from "./SmoothCollapse.tsx";
 import { TaskPlanCard } from "./TaskPlanCard.tsx";
+import {
+	BreathOrbLoader,
+	CopyMorphButton,
+	InkSwitch,
+	LusionHeroField,
+	MagneticDemoCard,
+	OdometerNumber,
+} from "./ui-moments/index.ts";
 
 const THINKING_LEVEL_LABELS: Record<ThinkingLevel, string> = {
 	off: "关",
@@ -243,6 +257,8 @@ function describeToolVerb(toolName: string): string {
 	switch (toolName) {
 		case "read":
 			return "细读源码";
+		case "read_batch":
+			return "批量研读";
 		case "edit":
 			return "细致修改";
 		case "write":
@@ -254,6 +270,36 @@ function describeToolVerb(toolName: string): string {
 		case "find":
 		case "ls":
 			return "浏览目录";
+		case "code_outline":
+			return "结构大纲";
+		case "find_symbol":
+			return "符号定位";
+		case "run_diagnostics":
+			return "原生快检";
+		case "browser_verify":
+			return "真机验收";
+		case "web_search":
+			return "联机检索";
+		case "web_fetch":
+			return "抓取文档";
+		case "analyze_image":
+			return "视觉理解";
+		case "list_threads":
+			return "查看会话";
+		case "rename_thread":
+			return "整理标题";
+		case "delete_thread":
+			return "清理会话";
+		case "delete_file":
+			return "移除文件";
+		case "move_file":
+			return "移动文件";
+		case "bg_start":
+			return "启动后台服务";
+		case "bg_output":
+			return "查看服务日志";
+		case "bg_stop":
+			return "停止后台服务";
 		case "powershell":
 		case "bash":
 			return "运行校验";
@@ -285,6 +331,8 @@ function describeLiveActivity(
 		switch (toolName) {
 			case "read":
 				return `正在细读${target || "文件内容"}…`;
+			case "read_batch":
+				return `正在并行研读多处切片${target ? `（${target}）` : ""}…`;
 			case "edit":
 				return `正在仔细修改${target || "代码"}…`;
 			case "write":
@@ -296,6 +344,34 @@ function describeLiveActivity(
 			case "find":
 			case "ls":
 				return `正在查看${target || "目录结构"}…`;
+			case "code_outline":
+				return `正在提取${target || "代码模块"}结构大纲…`;
+			case "find_symbol":
+				return `正在精准定位符号${target}…`;
+			case "run_diagnostics":
+				return `正在运行原生快速诊断${target ? `（${target}）` : ""}…`;
+			case "browser_verify":
+				return `正在用内置 Chromium 实测页面渲染与交互${target ? `（${target}）` : ""}…`;
+			case "web_search":
+				return `正在联网检索官方资料${target ? `：${target}` : ""}…`;
+			case "web_fetch":
+				return `正在抓取并提纯文档正文${target ? `（${target}）` : ""}…`;
+			case "analyze_image":
+				return `正在解析图片视觉信息${target}…`;
+			case "list_threads":
+				return "正在查看已有会话列表…";
+			case "rename_thread":
+				return `正在整理会话标题${target ? `（${target}）` : ""}…`;
+			case "delete_thread":
+				return `正在按你的要求处理会话清理${target ? `（${target}）` : ""}…`;
+			case "delete_file":
+				return `正在安全移除文件${target ? ` ${target}` : ""}…`;
+			case "move_file":
+				return `正在移动整理文件${target ? ` ${target}` : ""}…`;
+			case "bg_start":
+			case "bg_output":
+			case "bg_stop":
+				return `正在管理后台运行服务${target ? `（${target}）` : ""}…`;
 			case "powershell":
 			case "bash":
 				return `正在执行${target ? `命令 ${target}` : "验证命令"}…`;
@@ -440,6 +516,7 @@ function formatWriteStateLabel(delivery?: TurnDeliverySummary, fallbackSandbox?:
 function TurnDeliveryCard({
 	delivery,
 	fallbackFiles,
+	toolCalls,
 	thread,
 	userPromptText,
 	isLastTurn,
@@ -456,6 +533,7 @@ function TurnDeliveryCard({
 }: {
 	delivery?: TurnDeliverySummary;
 	fallbackFiles: string[];
+	toolCalls?: ThreadToolCallRecord[];
 	thread: ThreadRecord;
 	userPromptText?: string;
 	isLastTurn: boolean;
@@ -476,6 +554,14 @@ function TurnDeliveryCard({
 	const [fixingRedBlue, setFixingRedBlue] = useState(false);
 	const [showAllFiles, setShowAllFiles] = useState(false);
 
+	const redBlueVisualEvidence = useMemo(
+		() => (isLastTurn ? extractRuntimeVisualEvidence(redBlueState?.checkRuns) : null),
+		[isLastTurn, redBlueState?.checkRuns],
+	);
+	const toolVisualEvidence = useMemo(() => extractBrowserVerifyToolEvidence(toolCalls), [toolCalls]);
+	const deliveryVisualEvidence = useMemo(() => extractDeliveryBrowserVerifyEvidence(delivery), [delivery]);
+	const visualEvidence = redBlueVisualEvidence ?? toolVisualEvidence ?? deliveryVisualEvidence;
+
 	const filesList = delivery
 		? (delivery.turnArtifacts ?? delivery.changedFiles)
 		: fallbackFiles.map((p) => ({
@@ -491,13 +577,14 @@ function TurnDeliveryCard({
 		outcome === "completed" &&
 		filesList.length === 0 &&
 		checks.length === 0 &&
+		!visualEvidence &&
 		!delivery.generatedFallbackAnswer &&
 		delivery.writeState === "no_changes";
 
 	if (isPureQuietQa) {
 		return null;
 	}
-	if (!delivery && filesList.length === 0) {
+	if (!delivery && filesList.length === 0 && !visualEvidence) {
 		return null;
 	}
 
@@ -673,7 +760,7 @@ function TurnDeliveryCard({
 				</div>
 			)}
 
-			<div className="rts-quality-bar">
+			<div className={`rts-quality-bar ${!activeRedStatus && openRedFindings.length === 0 && checks.length === 0 ? "is-quiet" : ""}`}>
 				<div className="rts-quality-track" data-testid="rts-quality-track" aria-label="RTS 提质质量链">
 					{qualityStages.map((stg, idx) => (
 						<div key={stg.key} className="rts-q-item">
@@ -701,6 +788,14 @@ function TurnDeliveryCard({
 					{qualitySummary}
 				</div>
 			</div>
+
+			{visualEvidence && (
+				<RuntimeEvidenceGallery
+					evidence={visualEvidence}
+					compact
+					onInspectEntry={onInspectArtifact ? (entryPath) => onInspectArtifact(entryPath, "preview") : undefined}
+				/>
+			)}
 
 			{visibleFiles.length > 0 && (
 				<div className="artifact-list">
@@ -861,7 +956,11 @@ function LiveRunStrip({
 	return (
 		<div className={`live-run-strip ${waitingUserQuestion ? "" : "is-live-kinetic"}`} role="status" aria-live="polite">
 			<div className="live-run-main">
-				<RtsThinkingGlyph size={18} active={!waitingUserQuestion} className="live-run-glyph" />
+				{waitingUserQuestion ? (
+					<RtsThinkingGlyph size={18} active={false} className="live-run-glyph" />
+				) : (
+					<BreathOrbLoader variant="orb" size={16} tone="accent" />
+				)}
 				<span className={`live-run-phase ${waitingUserQuestion ? "" : "is-shimmer"}`}>{phaseLabel}</span>
 				{!waitingUserQuestion && <RtsWaveBars />}
 				{stepNum > 1 && <span className="live-run-step">第 {stepNum} 步</span>}
@@ -961,13 +1060,11 @@ function AssistantTurnBlock({
 	onFixAllRedBlue?: (findings: VerificationFinding[]) => Promise<void>;
 	onNotify?: (message: string, kind?: "ok" | "info" | "warn") => void;
 }) {
-	const [copiedMsg, setCopiedMsg] = useState(false);
 	const [regenerating, setRegenerating] = useState(false);
 	const [replyFolded, setReplyFolded] = useState(false);
 	const [processOpen, setProcessOpen] = useState<boolean>(isTurnActive);
 	const userToggledProcessRef = useRef(false);
 	const prevTurnActiveRef = useRef(isTurnActive);
-	const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
 	useEffect(() => {
 		if (isTurnActive && !userToggledProcessRef.current) {
@@ -979,12 +1076,6 @@ function AssistantTurnBlock({
 		}
 		prevTurnActiveRef.current = isTurnActive;
 	}, [isTurnActive]);
-
-	useEffect(() => {
-		return () => {
-			if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-		};
-	}, []);
 
 	const steps = group.assistantSteps;
 	if (steps.length === 0) return null;
@@ -1101,14 +1192,14 @@ function AssistantTurnBlock({
 						<span className="trace-summary-left">
 							<RtsThinkingGlyph size={16} active={isTurnActive} className="process-capsule-glyph" />
 							<span className="process-capsule-title">
-								{isTurnActive ? "正在思考与推进" : "思考与作业过程"}
+								{isTurnActive ? "正在思考与推进…" : "已思考"}
 							</span>
 							{isTurnActive && <RtsWaveBars className="is-compact" />}
-							<span className="process-capsule-stats">
-								· {steps.length} 步
-								{allTools.length > 0 ? ` · ${allTools.length} 次操作` : ""}
-								{totalThinkingChars > 0 ? ` · ${totalThinkingChars.toLocaleString()} 字思路` : ""}
-							</span>
+							{!isTurnActive && (
+								<span className="process-capsule-stats">
+									{allTools.length > 0 ? `· ${allTools.length} 项操作` : `· ${steps.length} 步`}
+								</span>
+							)}
 						</span>
 						<span className="trace-summary-right">
 							{displayDurationMs > 0 && <span className="trace-dur">{formatDurationMs(displayDurationMs)}</span>}
@@ -1193,6 +1284,7 @@ function AssistantTurnBlock({
 			<TurnDeliveryCard
 				delivery={turnDelivery}
 				fallbackFiles={touchedFiles}
+				toolCalls={allTools}
 				thread={thread}
 				userPromptText={group.userMsg?.content}
 				isLastTurn={isLastTurn}
@@ -1211,22 +1303,14 @@ function AssistantTurnBlock({
 			{!isTurnActive && (copyPayload || isLongFinalReply || (group.userMsg?.content && onRegenerateTurn)) && (
 				<div className="msg-actions-bar" data-testid="msg-actions-bar">
 					{copyPayload && (
-						<button
-							type="button"
-							className={`msg-act-btn ${copiedMsg ? "is-copied" : ""}`}
-							data-testid="msg-copy-btn"
-							onClick={() => {
-								void navigator.clipboard?.writeText(copyPayload).catch(() => {});
-								setCopiedMsg(true);
-								if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-								copyTimerRef.current = setTimeout(() => setCopiedMsg(false), 1800);
-								onNotify?.("已复制回答到剪贴板", "ok");
-							}}
+						<CopyMorphButton
+							text={copyPayload}
+							className="msg-act-btn"
+							size={12}
+							testId="msg-copy-btn"
 							title="复制这段回答"
-						>
-							{copiedMsg ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-							<span>{copiedMsg ? "已复制" : "复制"}</span>
-						</button>
+							onCopied={() => onNotify?.("已复制回答到剪贴板", "ok")}
+						/>
 					)}
 					{isLongFinalReply && (
 						<button
@@ -1287,11 +1371,17 @@ function AssistantTurnBlock({
 
 			{!isTurnActive && showTurnMetrics && sumPrompt + sumOutput > 0 && (
 				<div className="msg-usage-line">
-					{displayDurationMs > 0 && <span className="usage-dur">本轮耗时 {formatDurationMs(displayDurationMs)}</span>}
+					{displayDurationMs > 0 && (
+						<span className="usage-dur">
+							本轮耗时 <OdometerNumber value={formatDurationMs(displayDurationMs)} />
+						</span>
+					)}
 					{showTokenSpeed && turnTokPerSec > 0 && (
 						<span className="usage-speed">· {formatTokPerSec(turnTokPerSec)}</span>
 					)}
-					<span className={hitPct >= 50 ? "usage-hit-good" : ""}>· 缓存命中 {hitPct}%</span>
+					<span className={hitPct >= 50 ? "usage-hit-good" : ""}>
+						· 缓存命中 <OdometerNumber value={`${hitPct}%`} />
+					</span>
 					<span>· 读缓存 {sumCacheRead.toLocaleString()}</span>
 					<span>· 新输入 {sumInput.toLocaleString()}</span>
 					<span>· 输出 {sumOutput.toLocaleString()}</span>
@@ -1308,10 +1398,14 @@ function AssistantTurnBlock({
 						}
 					>
 						·{" "}
-						{formatCostWithCny(sumCost, 7.2, {
-							hasTokens: sumPrompt + sumOutput > 0,
-							costStatus: isLastTurn ? thread.usage?.costStatus : undefined,
-						}) || `$${sumCost.toFixed(4)}`}
+						<OdometerNumber
+							value={
+								formatCostWithCny(sumCost, 7.2, {
+									hasTokens: sumPrompt + sumOutput > 0,
+									costStatus: isLastTurn ? thread.usage?.costStatus : undefined,
+								}) || `$${sumCost.toFixed(4)}`
+							}
+						/>
 					</span>
 					<span className="usage-model">{modelLabel}</span>
 				</div>
@@ -1429,41 +1523,43 @@ interface StarterIntentCard {
 
 const STARTER_PROMPTS_BOUND: StarterIntentCard[] = [
 	{
-		title: "摸清项目脉络",
-		desc: "浏览目录与入口文件，用大白话讲清各模块职责。",
-		prompt: "先浏览这个项目的目录结构和核心文件，并用通俗的话总结每个模块是干嘛的。",
-		icon: "explore",
-	},
-	{
-		title: "创作矢量作品",
-		desc: "绘制精细矢量图形，生成可直接浏览器预览的页面。",
-		prompt: "帮我画一个鹈鹕骑自行车的精致矢量 SVG，保存为独立的 HTML 文件并给出打开路径。",
+		title: "10 秒生成物理微交互页",
+		desc: "用纯 HTML/JS 写出可拖拽弹簧控件 + 实时预览与双视口自检。",
+		prompt:
+			"创建一个带有磁性光标点阵背景与弹簧物理切换开关的独立单文件 HTML 作品页面，确保桌面与手机窄屏均无溢出。",
 		icon: "craft",
 	},
 	{
-		title: "红蓝实证把关",
-		desc: "开启红队审查，用自动化实测和挑刺清单替当前改动兜底。",
-		prompt: "为当前项目补充关键自动化验证，并开启红蓝实证审查把关改动质量。",
+		title: "红蓝对抗真机抓错闭环",
+		desc: "体验 Chromium 探针抓死按钮/原地空转，再由红方审查出清。",
+		prompt:
+			"为当前项目关键界面做一轮全面检验，开启红蓝实证审查并验证所有交互和动效真实生效。",
 		icon: "verify",
+	},
+	{
+		title: "摸清项目脉络与安全重构",
+		desc: "先看全局结构与入口边界，用大白话梳理各模块职责。",
+		prompt: "先浏览这个项目的目录结构和核心文件，并用通俗的话总结每个模块是干嘛的。",
+		icon: "explore",
 	},
 ];
 
 const STARTER_PROMPTS_UNBOUND: StarterIntentCard[] = [
 	{
-		title: "认识工作台能力",
-		desc: "了解文件编辑、按轮安全回退与红蓝双栏协作。",
+		title: "认识 RTS-Agent OS 提质链路",
+		desc: "了解按轮隔离、Chromium 实测证据与红蓝双栏攻防。",
 		prompt: "先介绍下你能帮我完成哪些工程任务？支持哪些本地控制？",
 		icon: "explore",
 	},
 	{
-		title: "技术原理梳理",
-		desc: "一起聊清架构方案、协议差异或排查棘手 Bug。",
-		prompt: "解释一下 HTTP/2 与 HTTP/3 的核心差异及适用场景。",
+		title: "互动动画与物理架构设计",
+		desc: "聊聊前端微交互手感、弹簧阻尼或高帧率 Canvas 实现。",
+		prompt: "结合阻尼弹簧与 Web Animations API，给我一套兼顾性能与手感的微交互实现思路。",
 		icon: "craft",
 	},
 	{
-		title: "结构化方案设计",
-		desc: "先一起对齐接口契约与边界条件，再落地实现。",
+		title: "状态机与容错恢复设计",
+		desc: "对齐接口契约与幂等边界条件，再落手编码。",
 		prompt: "帮我设计一个 TypeScript 状态机，保证重启恢复时的幂等性。",
 		icon: "verify",
 	},
@@ -1969,6 +2065,22 @@ export function ConversationPane({
 			: thinkingOptions[0];
 	const strategyShortLabel =
 		thread.strategy === "only" ? "单兵 Only" : thread.strategy === "ultra" ? "全力并发 Ultra" : "智能编队 Auto";
+	const permissionShortLabel =
+		thread.permissionLevel === "full-access"
+			? "全权自主"
+			: thread.permissionLevel === "read-write"
+				? "标准读写"
+				: thread.permissionLevel === "read-only"
+					? "只读"
+					: thread.permissionLevel === "write-only"
+						? "只写"
+						: "停用";
+	const permissionToneClass =
+		thread.permissionLevel === "full-access"
+			? "is-full"
+			: thread.permissionLevel === "read-only" || thread.permissionLevel === "none"
+				? "is-restricted"
+				: "is-guarded";
 	const lastTurn = turns[turns.length - 1];
 	const activeTurnHasLiveCapsule =
 		thread.status === "running" &&
@@ -2014,6 +2126,7 @@ export function ConversationPane({
 				<span className="aurora-orb orb-a" />
 				<span className="aurora-orb orb-b" />
 			</div>
+			{isEmptyCentered && <LusionHeroField />}
 
 			<header className="conv-session-header">
 				<div className="session-header-left">
@@ -2063,21 +2176,40 @@ export function ConversationPane({
 					>
 						{strategyShortLabel}
 					</button>
+
+					{!isUnbound && (
+						<button
+							type="button"
+							className={`permission-live-pill ${permissionToneClass}`}
+							data-testid="header-permission-pill"
+							disabled={isRunning}
+							onClick={() => {
+								if (thread.permissionLevel === "full-access") {
+									void onUpdateConfig({ permissionLevel: "read-write" });
+								} else if (thread.permissionLevel === "read-write") {
+									void onUpdateConfig({ permissionLevel: "full-access" });
+								} else {
+									setConfigPopoverOpen((v) => !v);
+								}
+							}}
+							title="工作区工具权限（全权自主可直接改移删文件并跑测且支持一键回退；点击在全权自主与标准读写间切换）"
+						>
+							{permissionShortLabel}
+						</button>
+					)}
 				</div>
 
 				<div className="session-header-right">
 					{!isUnbound && (
-						<button
-							type="button"
-							className={`session-toggle-pill ${redBlueEnabled ? "is-on" : ""}`}
-							data-testid="toggle-red-blue-btn"
-							aria-pressed={redBlueEnabled}
-							onClick={onToggleRedBlue}
+						<InkSwitch
+							checked={redBlueEnabled}
+							onToggle={onToggleRedBlue}
+							testId="toggle-red-blue-btn"
+							tone="red"
+							label="红蓝审查"
+							icon={<RtsRedCatMark size={15} active={redBlueEnabled} className="redblue-toggle-cat" />}
 							title="开启后将在右侧并排展示红方证据审查与双栏攻防过程"
-						>
-							<RtsRedCatMark size={15} active={redBlueEnabled} className="redblue-toggle-cat" />
-							<span>红蓝审查</span>
-						</button>
+						/>
 					)}
 
 					{!isUnbound && onToggleWorkbench && (
@@ -2815,11 +2947,9 @@ export function ConversationPane({
 				<div className="starter-card-grid-wrap">
 					<div className="starter-card-grid">
 						{starterList.map((item) => (
-							<button
+							<MagneticDemoCard
 								key={item.title}
-								type="button"
-								className="starter-card spotlight-surface"
-								onMouseMove={handleSpotlightMove}
+								className="starter-card"
 								onClick={() => onDraftChange(item.prompt)}
 							>
 								<div className="starter-card-head">
@@ -2835,7 +2965,7 @@ export function ConversationPane({
 									<strong>{item.title}</strong>
 								</div>
 								<span className="starter-card-desc">{item.desc}</span>
-							</button>
+							</MagneticDemoCard>
 						))}
 					</div>
 				</div>

@@ -269,6 +269,7 @@ export class EcosystemRegistry {
 		workspaceRoot: string;
 		settings?: EcosystemSettingsRoots;
 		userHomeDir?: string;
+		builtinOnly?: boolean;
 	}): EcosystemManifest {
 		const workspaceRoot = resolve(params.workspaceRoot);
 		const userHome = params.userHomeDir ? resolve(params.userHomeDir) : this.defaultUserHomeDir;
@@ -283,7 +284,7 @@ export class EcosystemRegistry {
 		const overrides = this.store.listOverrides(workspaceRoot);
 		const overrideMap = new Map<string, EcosystemResourceOverride>(overrides.map((o) => [o.resourceId, o]));
 
-		const storedBundles = this.store.listBundles(workspaceRoot);
+		const storedBundles = params.builtinOnly ? [] : this.store.listBundles(workspaceRoot);
 		const bundles: EcosystemPluginBundleRecord[] = storedBundles.map((b) => {
 			const ov = overrideMap.get(`plugin:${b.bundleId}`);
 			return {
@@ -294,26 +295,41 @@ export class EcosystemRegistry {
 		const enabledBundles = bundles.filter((b) => b.enabled && existsSync(b.stagedPath));
 
 		// 1. Rules discovery across user/bundle/project layers
-		const rules = this.resolveRules(workspaceRoot, enabledBundles, overrideMap, diagnostics);
+		const rules = params.builtinOnly
+			? []
+			: this.resolveRules(workspaceRoot, enabledBundles, overrideMap, diagnostics);
 
 		// 2. Skills discovery via SDK on approved roots ONLY
-		const skills = this.resolveSkills(workspaceRoot, userHome, settings, enabledBundles, overrideMap, diagnostics);
-
-		// 3. Commands discovery & alias reservation
-		const commands = this.resolveCommands(workspaceRoot, enabledBundles, overrideMap, diagnostics);
-
-		// 4. MCP servers normalization, precedence merge, and SQLite trust status evaluation
-		const mcpServers = this.resolveMcpServers(
+		const skills = this.resolveSkills(
 			workspaceRoot,
 			userHome,
-			settings,
+			params.builtinOnly
+				? {
+						includeBuiltinEcosystem: settings.includeBuiltinEcosystem,
+						includeUserClaudeConfig: false,
+						includeUserCodexSkills: false,
+					}
+				: settings,
 			enabledBundles,
 			overrideMap,
 			diagnostics,
+			params.builtinOnly,
 		);
 
+		// 3. Commands discovery & alias reservation
+		const commands = params.builtinOnly
+			? []
+			: this.resolveCommands(workspaceRoot, enabledBundles, overrideMap, diagnostics);
+
+		// 4. MCP servers normalization, precedence merge, and SQLite trust status evaluation
+		const mcpServers = params.builtinOnly
+			? []
+			: this.resolveMcpServers(workspaceRoot, userHome, settings, enabledBundles, overrideMap, diagnostics);
+
 		// 5. Hooks parsing (static notifications/text only; executable/http disabled on Windows)
-		const hooks = this.resolveHooks(workspaceRoot, enabledBundles, overrideMap, diagnostics);
+		const hooks = params.builtinOnly
+			? []
+			: this.resolveHooks(workspaceRoot, enabledBundles, overrideMap, diagnostics);
 
 		const revisionPayload = {
 			bundles: bundles.map((b) => ({ bundleId: b.bundleId, revision: b.revision, enabled: b.enabled })),
@@ -603,6 +619,7 @@ export class EcosystemRegistry {
 		enabledBundles: readonly EcosystemPluginBundleRecord[],
 		overrideMap: Map<string, EcosystemResourceOverride>,
 		diagnostics: EcosystemDiagnostic[],
+		builtinOnly = false,
 	): EcosystemSkillEntry[] {
 		const scanSpecs: Array<{
 			dir: string;
@@ -691,19 +708,20 @@ export class EcosystemRegistry {
 			}
 		}
 
-		for (const [subDir, fmt, tag] of [
-			[".agents/skills", "codex", "agents"],
-			[".cursor/skills", "cursor", "cursor"],
-			[".claude/skills", "claude-plugin", "claude"],
-		] as const) {
-			scanSpecs.push({
-				dir: join(workspaceRoot, ...subDir.split("/")),
-				sdkSource: "project",
-				format: fmt,
-				scope: "project",
-				prefix: `project:${tag}`,
-			});
-		}
+		if (!builtinOnly)
+			for (const [subDir, fmt, tag] of [
+				[".agents/skills", "codex", "agents"],
+				[".cursor/skills", "cursor", "cursor"],
+				[".claude/skills", "claude-plugin", "claude"],
+			] as const) {
+				scanSpecs.push({
+					dir: join(workspaceRoot, ...subDir.split("/")),
+					sdkSource: "project",
+					format: fmt,
+					scope: "project",
+					prefix: `project:${tag}`,
+				});
+			}
 
 		if (this.includeBuiltinEcosystem !== false && settings.includeBuiltinEcosystem && builtinSkillsDir) {
 			scanSpecs.push({
