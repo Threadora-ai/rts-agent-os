@@ -108,7 +108,7 @@ export async function analyzeImagesWithVisionBridge(
 	});
 	const unsubscribe = session.subscribe((event) => {
 		if (event.type === "message_end" && event.message.role === "assistant") {
-			onUsage?.(extractAssistantCacheStats(event.message, undefined));
+			onUsage?.(extractAssistantCacheStats(event.message, undefined, model));
 		}
 	});
 	const abort = () => {

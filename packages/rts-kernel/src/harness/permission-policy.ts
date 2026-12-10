@@ -22,20 +22,33 @@ const DIAGNOSTIC_LINE_PATTERN =
 
 const SHELL_TOOL = process.platform === "win32" ? "powershell" : "bash";
 
-export function getPermissionTools(level: PermissionLevel, includeSubagentTool = false): string[] {
+export function getPermissionTools(level: PermissionLevel, includeSubagentTool?: boolean): string[] {
 	let base: string[];
 	switch (level) {
 		case "none":
 			return [];
 		case "read-only":
 			base = ["find", "grep", "ls", "read"];
+			// Non-interactive investigators retain their existing narrow tool contract.
+			if (includeSubagentTool !== false) base.push("read_batch");
 			if (includeSubagentTool) base.push("delegate_subagent", "update_plan", "ask_user");
 			return [...base].sort();
 		case "write-only":
 			return ["write"];
 		case "read-write":
 		case "full-access":
-			base = ["edit", "find", "grep", "ls", "patch_files", SHELL_TOOL, "read", "write"];
+			base = [
+				"edit",
+				"find",
+				"grep",
+				"ls",
+				"patch_files",
+				SHELL_TOOL,
+				"read",
+				"read_batch",
+				"run_diagnostics",
+				"write",
+			];
 			if (includeSubagentTool) {
 				base.push("delegate_subagent", "run_parallel_sectors", "update_plan", "ask_user");
 			}
@@ -236,6 +249,7 @@ export function truncateToolOutputText(
 export interface HarnessExtensionOptions {
 	workingDir: string;
 	mountRootPath?: string;
+	approvedSkillFiles?: readonly string[];
 	permissionLevel: PermissionLevel;
 	systemPrompt: string;
 	protectedDirs?: readonly string[];
@@ -251,7 +265,12 @@ export interface HarnessExtensionOptions {
 		toolCallId: string;
 		isError: boolean;
 	}) => Promise<void> | void;
-	onBeforeOpaqueTool?: (info: { toolName: string; toolCallId: string; reason: string }) => Promise<void> | void;
+	onBeforeOpaqueTool?: (info: {
+		toolName: string;
+		toolCallId: string;
+		reason: string;
+		command?: string;
+	}) => Promise<void> | void;
 }
 
 const READ_TOOLS = new Set(["read", "grep", "find", "ls", "analyze_image"]);
@@ -368,11 +387,25 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 				return undefined;
 			}
 
+			if (event.toolName === "run_diagnostics" || event.toolName === "read_batch") {
+				if (perm === "write-only" || (perm === "read-only" && event.toolName === "run_diagnostics"))
+					return { block: true, reason: `Permission level ${perm} forbids ${event.toolName}` };
+				// The tool validates each individual path immediately before reading it.
+				return undefined;
+			}
+
 			if (READ_TOOLS.has(event.toolName)) {
 				if (perm === "write-only") {
 					return { block: true, reason: `Permission level "write-only" forbids ${event.toolName}.` };
 				}
 				const rawPath = String((event.input as { path?: string }).path ?? ".");
+				if (
+					event.toolName === "read" &&
+					options.approvedSkillFiles?.includes(rawPath) &&
+					existsSync(rawPath) &&
+					canonicalComparePath(realpathSync(rawPath)) === canonicalComparePath(resolve(rawPath))
+				)
+					return undefined;
 				const candidateRoots =
 					perm === "full-access" && options.mountRootPath && options.mountRootPath !== options.workingDir
 						? [options.workingDir, options.mountRootPath]
@@ -442,6 +475,7 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 						await options.onBeforeOpaqueTool?.({
 							toolName: event.toolName,
 							toolCallId,
+							command: cmd,
 							reason: `opaque_shell: ${cmd.trim().slice(0, 120)}`,
 						});
 					}
@@ -578,6 +612,7 @@ export function createHarnessExtensionFactory(options: HarnessExtensionOptions):
 					isError: Boolean(event.isError),
 				});
 			}
+			if (event.toolName === "read_batch") return undefined; // Each numbered slice shares one byte budget.
 			if (!Array.isArray(event.content) || event.content.length === 0) return undefined;
 			let changed = false;
 			const nextContent = event.content.map((part) => {

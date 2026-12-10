@@ -61,11 +61,12 @@ function sha256Buffer(buf: Buffer): string {
 	return createHash("sha256").update(buf).digest("hex");
 }
 
-function runGit(cwd: string, args: readonly string[]): string {
+function runGit(cwd: string, args: readonly string[], input?: string): string {
 	return execFileSync("git", [...args], {
 		cwd,
 		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
+		input,
+		stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 		windowsHide: true,
 		maxBuffer: 10 * 1024 * 1024,
 	});
@@ -134,7 +135,7 @@ export class WorkspacePublisher {
 		this.onEvent = onEvent;
 	}
 
-	private withCampaignLock<T>(campaignId: string, fn: () => Promise<T>): Promise<T> {
+	withCampaignLock<T>(campaignId: string, fn: () => T | Promise<T>): Promise<T> {
 		const previous = this.publishQueues.get(campaignId) ?? Promise.resolve();
 		const run = previous.then(fn, fn);
 		const marker = run.then(
@@ -261,19 +262,12 @@ export class WorkspacePublisher {
 			}
 
 			// Verify every touched file still matches its base hash in the canonical workspace.
-			const currentWorkspace = collectWorkspaceFiles(options.workspaceDir);
-			const stalePaths: string[] = [];
-			for (const relPath of changes.added) {
-				if (currentWorkspace.has(relPath)) {
-					stalePaths.push(relPath);
-				}
-			}
-			for (const relPath of [...changes.modified, ...changes.deleted]) {
-				const live = currentWorkspace.get(relPath);
-				if (!live || live.hash !== options.baseManifest[relPath]) {
-					stalePaths.push(relPath);
-				}
-			}
+			const stalePaths = allChanged.filter((relPath) => {
+				const target = assertNoSymlinkEscape(options.workspaceDir, relPath, { checkHardLinks: true });
+				return (
+					(existsSync(target) ? sha256Buffer(readFileSync(target)) : undefined) !== options.baseManifest[relPath]
+				);
+			});
 			if (stalePaths.length > 0) {
 				throw new StaleBaseError(
 					`Stale base revision detected while publishing sector "${lease.sectorId}": ${stalePaths.join(", ")}`,
@@ -293,23 +287,48 @@ export class WorkspacePublisher {
 				rmSync(target, { force: true });
 			}
 
-			runGit(options.workspaceDir, ["add", "-A"]);
-			const porcelain = runGit(options.workspaceDir, ["status", "--porcelain"]).trim();
 			const campaign = this.store.getCampaign(options.campaignId);
 			const nextRev = (campaign?.revision ?? options.baseRevision) + 1;
-
-			let unifiedDiff = "";
-			if (porcelain.length > 0) {
-				runGit(options.workspaceDir, [
-					"commit",
-					"-m",
-					`rts: publish sector ${lease.sectorId} (rev ${nextRev}, fence ${lease.fenceToken})`,
-				]);
-				runGit(options.workspaceDir, ["tag", "-f", `rts-rev-${nextRev}`, "HEAD"]);
-				unifiedDiff = runGit(options.workspaceDir, ["diff", "HEAD~1", "HEAD"]);
-			} else {
-				runGit(options.workspaceDir, ["tag", "-f", `rts-rev-${nextRev}`, "HEAD"]);
+			const pathspecInput = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+			if (changes.added.length > 0) {
+				runGit(
+					options.workspaceDir,
+					["--literal-pathspecs", "add", "--intent-to-add", ...pathspecInput],
+					changes.added.join("\0") + "\0",
+				);
 			}
+
+			// Limit both the patch and the commit to the leased files, even if the index contains other work.
+			let unifiedDiff = "";
+			let batch: string[] = [];
+			let batchLength = 0;
+			const collectPatch = () =>
+				runGit(options.workspaceDir, ["--literal-pathspecs", "diff", "--no-renames", "HEAD", "--", ...batch]);
+			for (const path of allChanged) {
+				if (batchLength + path.length > 12_000 && batch.length) {
+					unifiedDiff += collectPatch();
+					batch = [];
+					batchLength = 0;
+				}
+				batch.push(path);
+				batchLength += path.length + 3;
+			}
+			unifiedDiff += collectPatch();
+			if (unifiedDiff) {
+				runGit(
+					options.workspaceDir,
+					[
+						"--literal-pathspecs",
+						"commit",
+						"--only",
+						...pathspecInput,
+						"-m",
+						`rts: publish sector ${lease.sectorId} (rev ${nextRev}, fence ${lease.fenceToken})`,
+					],
+					allChanged.join("\0") + "\0",
+				);
+			}
+			runGit(options.workspaceDir, ["tag", "-f", `rts-rev-${nextRev}`, "HEAD"]);
 
 			const publishEvents = this.store.runInTransaction(() => {
 				this.store.updateCampaignRevision(options.campaignId, nextRev);

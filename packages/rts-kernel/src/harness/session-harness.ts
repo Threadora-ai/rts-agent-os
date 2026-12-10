@@ -59,6 +59,7 @@ import {
 	resolveProtectedDirKeys,
 	truncateToolOutputText,
 } from "./permission-policy.ts";
+import { explainEditMismatch } from "./workspace-inspection.ts";
 
 type WriteToolName = "write" | "edit";
 
@@ -70,7 +71,7 @@ export interface MediatedWriteToolsOptions {
 	getWriteBlockReason?: (relPath: string, toolName: WriteToolName) => string | undefined;
 	verifyWriteScope?: (relPath: string, toolName: WriteToolName) => void;
 	onBeforeWrite?: (relPath: string, toolName: WriteToolName) => void;
-	onAfterWrite?: (relPath: string, toolName: WriteToolName) => void;
+	onAfterWrite?: (relPath: string, toolName: WriteToolName, succeeded: boolean) => void;
 }
 
 export function createMediatedWriteCustomTools(options: MediatedWriteToolsOptions): ToolDefinition[] {
@@ -103,11 +104,14 @@ export function createMediatedWriteCustomTools(options: MediatedWriteToolsOption
 		try {
 			verifyWrite(relPath, toolName, signal);
 			options.onBeforeWrite?.(relPath, toolName);
+			let succeeded = false;
 			try {
-				return await execute(relPath);
+				const result = await execute(relPath);
+				succeeded = true;
+				return result;
 			} finally {
 				try {
-					options.onAfterWrite?.(relPath, toolName);
+					options.onAfterWrite?.(relPath, toolName, succeeded);
 				} catch {
 					// Observation must not mask an execution error or turn a completed write into a retry.
 				}
@@ -135,9 +139,19 @@ export function createMediatedWriteCustomTools(options: MediatedWriteToolsOption
 			...editBase,
 			executionMode: "sequential",
 			execute: (id, input, signal, ...rest) =>
-				runMediatedExecute("edit", input.path, signal, (path) =>
-					editBase.execute(id, { ...input, path }, signal, ...rest),
-				),
+				runMediatedExecute("edit", input.path, signal, async (path) => {
+					try {
+						return await editBase.execute(id, { ...input, path }, signal, ...rest);
+					} catch (error) {
+						if (!(error instanceof Error) || !/^(?:Could not find |Found \d+ occurrences )/.test(error.message))
+							throw error;
+						const index = Number(/edits\[(\d+)\]/.exec(error.message)?.[1] ?? 0);
+						const full = assertNoSymlinkEscape(workingDir, path, { checkHardLinks: true });
+						throw new Error(explainEditMismatch(full, input.edits[index].oldText, error.message), {
+							cause: error,
+						});
+					}
+				}),
 		};
 		tools.push(edit as unknown as ToolDefinition);
 	}

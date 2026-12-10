@@ -46,6 +46,7 @@ import {
 	type RedBlueVerifyCallbacks,
 	reconcileFindingsClearance,
 } from "../verification/red-blue-arena.ts";
+import type { RuntimeBrowserProbe } from "../verification/runtime-browser-probe.ts";
 import { ExternalCliWorkerAdapter } from "../workers/mcp-cli-adapters.ts";
 import { PiWorkerAdapter, type WorkerRunner, type WorkerRunResult } from "../workers/pi-worker.ts";
 import {
@@ -89,6 +90,8 @@ export interface ParallelSectorsExecutionResult {
 }
 
 export interface CreateCampaignInput {
+	includeOptimizations?: boolean;
+	enableForbiddenIp?: boolean;
 	goal: string;
 	presetId?: string;
 	workspaceId?: string;
@@ -130,6 +133,7 @@ export function classifyFollowUpIntent(text: string): "question" | "change" {
 }
 
 export interface CoordinatorDependencies {
+	runtimeBrowserProbe?: RuntimeBrowserProbe;
 	campaignsRoot: string;
 	store: SqliteStore;
 	leaseStore: MineLeaseStore;
@@ -439,6 +443,7 @@ export class CampaignCoordinator {
 				testHooks: deps.mountTxTestHooks,
 			});
 		this.redBlueArena = new RedBlueArena({
+			runtimeBrowserProbe: deps.runtimeBrowserProbe,
 			store: deps.store,
 			publisher: deps.publisher,
 			barracks: deps.barracks,
@@ -602,6 +607,8 @@ export class CampaignCoordinator {
 				v: 1,
 				id,
 				goal: input.goal.trim(),
+				includeOptimizations: input.includeOptimizations === true,
+				enableForbiddenIp: input.enableForbiddenIp === true,
 				presetId: input.presetId?.trim() || "rts-opc-standard-v1",
 				...(workspaceId ? { workspaceId } : {}),
 				maxTokens: input.maxTokens !== undefined ? Math.max(1_000, Math.round(input.maxTokens)) : defaultMaxTokens,
@@ -2606,6 +2613,7 @@ export class CampaignCoordinator {
 			const priorOpenFindings = this.deps.store.listOpenFindings(campaign.id);
 			const verifyRes = await this.redBlueArena.verifyRevision({
 				campaign: liveCampaign,
+				existingOpenFindings: priorOpenFindings,
 				sectors,
 				verifyRoot,
 				sessionsRoot,

@@ -10,6 +10,8 @@ class KernelHost {
 		dataDir,
 		vaultFile,
 		releaseManifestPath,
+		runtimeProbeUrl,
+		runtimeProbeToken,
 		onThreadEvent,
 		onThreadStreamStatus,
 		onCampaignEvent,
@@ -21,6 +23,8 @@ class KernelHost {
 		this.dataDir = dataDir;
 		this.vaultFile = vaultFile;
 		this.releaseManifestPath = releaseManifestPath || null;
+		this.runtimeProbeUrl = runtimeProbeUrl || null;
+		this.runtimeProbeToken = runtimeProbeToken || null;
 		this.onThreadEvent = onThreadEvent;
 		this.onThreadStreamStatus = onThreadStreamStatus;
 		this.onCampaignEvent = onCampaignEvent;
@@ -46,6 +50,8 @@ class KernelHost {
 			...process.env,
 			RTS_DESKTOP_TOKEN: this.authToken,
 			...(this.releaseManifestPath ? { RTS_RELEASE_MANIFEST_PATH: this.releaseManifestPath } : {}),
+			...(this.runtimeProbeUrl ? { RTS_RUNTIME_PROBE_URL: this.runtimeProbeUrl } : {}),
+			...(this.runtimeProbeToken ? { RTS_RUNTIME_PROBE_TOKEN: this.runtimeProbeToken } : {}),
 		};
 
 		// Prefer the verified Node 24 ABI bundled inside Electron, otherwise artifact-local Node 24 runtime, then PATH.

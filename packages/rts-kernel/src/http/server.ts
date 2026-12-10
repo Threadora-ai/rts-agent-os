@@ -1263,6 +1263,23 @@ export async function startControlPlaneServer(
 				return;
 			}
 
+			const artifactMatch = pathname.match(/^\/v1\/threads\/([^/]+)\/artifacts$/);
+			if (method === "GET" && artifactMatch) {
+				const scope = url.searchParams.get("scope") ?? "session";
+				const turnId = url.searchParams.get("turnId")?.trim();
+				if ((scope !== "turn" && scope !== "session") || (scope === "turn" && !turnId)) {
+					sendJson(res, 400, { error: "Provide session scope, or turn scope with turnId" });
+				} else if (!deps.threadRuntime) {
+					sendJson(res, 501, { error: "ThreadRuntime is not configured" });
+				} else {
+					sendJson(
+						res,
+						200,
+						deps.threadRuntime.getThreadArtifacts(decodeURIComponent(artifactMatch[1]), scope, turnId),
+					);
+				}
+				return;
+			}
 			const thrFilesMatch = pathname.match(/^\/v1\/threads\/([^/]+)\/files$/);
 			if (method === "GET" && thrFilesMatch) {
 				if (!deps.threadRuntime) {
@@ -1270,7 +1287,8 @@ export async function startControlPlaneServer(
 					return;
 				}
 				const threadId = decodeURIComponent(thrFilesMatch[1]);
-				sendJson(res, 200, { threadId, files: deps.threadRuntime.listThreadFiles(threadId) });
+				const inventory = deps.threadRuntime.listThreadFiles(threadId, 501);
+				sendJson(res, 200, { threadId, files: inventory.slice(0, 500), truncated: inventory.length > 500 });
 				return;
 			}
 
@@ -1666,6 +1684,7 @@ export async function startControlPlaneServer(
 							redModelId: nullableSetting(body.redModelId),
 							redThinkingLevel: thinkingSetting(body.redThinkingLevel),
 							auditFocusAreas: parseRedFocusAreas(body.auditFocusAreas),
+							enableForbiddenIp: body.enableForbiddenIp === true,
 							includeOptimizations:
 								typeof body.includeOptimizations === "boolean" ? body.includeOptimizations : undefined,
 							...(customAuditPrompt ? { customAuditPrompt } : {}),

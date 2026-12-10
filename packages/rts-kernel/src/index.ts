@@ -426,8 +426,18 @@ export interface RtsKernelRuntime {
 	close(): Promise<void> | void;
 }
 
+export {
+	createHttpRuntimeBrowserProbe,
+	type RuntimeBrowserProbe,
+	type RuntimeBrowserProbeInput,
+	type RuntimeBrowserProbeResult,
+} from "./verification/runtime-browser-probe.ts";
+
+import type { RuntimeBrowserProbe } from "./verification/runtime-browser-probe.ts";
+
 export function createRtsKernelRuntime(
 	options: Partial<RuntimeModelSettings> & {
+		runtimeBrowserProbe?: RuntimeBrowserProbe;
 		campaignsRoot: string;
 		dbPath?: string;
 		defaultProviderId?: string;
@@ -536,6 +546,7 @@ export function createRtsKernelRuntime(
 		});
 		const campaignMountRecoveryReport = mountTx.recoverIncompleteOps();
 		const coordinator = new CampaignCoordinator({
+			runtimeBrowserProbe: options.runtimeBrowserProbe,
 			campaignsRoot,
 			store,
 			leaseStore,
@@ -558,6 +569,7 @@ export function createRtsKernelRuntime(
 		});
 		coordinatorRef = coordinator;
 		const threadRuntime = new ThreadRuntime({
+			runtimeBrowserProbe: options.runtimeBrowserProbe,
 			maxConcurrentSubagents: options.maxConcurrentSubagents,
 			redBlueAutoConverge: options.redBlueAutoConverge,
 			redBlueFocusAreas: options.redBlueFocusAreas,

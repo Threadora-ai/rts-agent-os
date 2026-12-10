@@ -1844,7 +1844,10 @@ export function SettingsView({
 														<span>{label}</span>
 														<strong>{bucket.totalTokens.toLocaleString()} tokens</strong>
 														<span className="muted-sm">
-															{formatCostWithCny(bucket.costUsd) || `$${bucket.costUsd.toFixed(4)}`}
+															{formatCostWithCny(bucket.costUsd, 7.2, {
+																hasTokens: bucket.totalTokens > 0,
+																costStatus: bucket.costStatus,
+															}) || `$${bucket.costUsd.toFixed(4)}`}
 														</span>
 													</div>
 												);

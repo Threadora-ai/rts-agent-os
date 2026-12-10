@@ -781,7 +781,7 @@ function childEnvironment(
 		if (key.toUpperCase() !== "RTS_NET_GUARD_MODE") setEnvironmentValue(env, key, value);
 	}
 	for (const key of Object.keys(env)) {
-		if (key.toUpperCase() === "RTS_NET_GUARD_MODE") delete env[key];
+		if (["RTS_NET_GUARD_MODE", "RTS_RUNTIME_PROBE_TOKEN"].includes(key.toUpperCase())) delete env[key];
 	}
 	if (runTempDir !== undefined) {
 		for (const [key, name] of Object.entries(redirectedEnvironment)) {

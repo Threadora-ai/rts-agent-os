@@ -71,6 +71,7 @@ import {
 	type TurnCheckpointCoverage,
 	type TurnCheckpointDetail,
 	type TurnCheckpointState,
+	type TurnDeliveryFileRecord,
 	type TurnDeliverySummary,
 	type TurnFileMutationRecord,
 	UNBOUND_WORKSPACE_ID,
@@ -88,6 +89,7 @@ import {
 } from "../harness/approval-rules.ts";
 import { computeCacheHitPct, computeTokensPerSec } from "../harness/cache-prompt-builder.ts";
 import { canonicalComparePath } from "../workspace/path-guard.ts";
+import type { ThreadApplyPreimage } from "../workspace/workspace-mounts.ts";
 import {
 	type OwnerLockProbeResult,
 	probeOwnerLockForTakeover,
@@ -676,6 +678,26 @@ export class SqliteStore {
 				min_retained_seq INTEGER NOT NULL DEFAULT 1,
 				FOREIGN KEY (thread_id) REFERENCES threads(thread_id) ON DELETE CASCADE
 			);
+			CREATE TABLE IF NOT EXISTS thread_mutation_receipts (
+				seq INTEGER PRIMARY KEY AUTOINCREMENT, receipt_id TEXT NOT NULL UNIQUE,
+				workspace_id TEXT NOT NULL, thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+				turn_id TEXT NOT NULL, baseline_id TEXT NOT NULL, path TEXT NOT NULL, old_path TEXT, attempt_id TEXT,
+				before_hash TEXT, after_hash TEXT, op TEXT NOT NULL, origin TEXT NOT NULL,
+				state TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_thread_receipts ON thread_mutation_receipts(thread_id,baseline_id,state,turn_id);
+			CREATE TABLE IF NOT EXISTS thread_apply_journals (
+				thread_id TEXT NOT NULL, operation_id TEXT NOT NULL, workspace_id TEXT NOT NULL, mount_root TEXT NOT NULL,
+				preimages TEXT NOT NULL, PRIMARY KEY(thread_id, operation_id)
+			);
+			CREATE TABLE IF NOT EXISTS thread_verification_receipts (
+				thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+				cache_key TEXT NOT NULL, receipt_json TEXT NOT NULL
+			);
+			CREATE TABLE IF NOT EXISTS thread_review_budget (
+				thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE, chain_id TEXT NOT NULL,
+				revision INTEGER NOT NULL, rounds_spent INTEGER NOT NULL DEFAULT 0, max_rounds INTEGER NOT NULL DEFAULT 2, cancelled INTEGER NOT NULL DEFAULT 0
+			);
 			CREATE TABLE IF NOT EXISTS turn_checkpoints (
 				checkpoint_id TEXT PRIMARY KEY,
 				thread_id TEXT NOT NULL,
@@ -1010,6 +1032,7 @@ export class SqliteStore {
 			["turn_id", "TEXT"],
 			["provider_call_id", "TEXT"],
 			["usage_available", "INTEGER NOT NULL DEFAULT 1"],
+			["pricing_unknown_tokens", "INTEGER"],
 		]);
 		this.db.exec(
 			`CREATE UNIQUE INDEX IF NOT EXISTS idx_campaign_usage_dedup ON campaign_usage_samples (campaign_id, provider_call_id) WHERE provider_call_id IS NOT NULL;`,
@@ -1037,6 +1060,18 @@ export class SqliteStore {
 			["red_blue_status", "TEXT NOT NULL DEFAULT 'idle'"],
 			["active_plan_json", "TEXT"],
 		]);
+		ensureColumns("threads", [["baseline_id", "TEXT"]]);
+		ensureColumns("red_blue_check_runs", [["audit_json", "TEXT"]]);
+		this.db.exec(
+			"CREATE TABLE IF NOT EXISTS runtime_probe_receipts (owner_id TEXT NOT NULL, cache_key TEXT NOT NULL, result_json TEXT NOT NULL, PRIMARY KEY(owner_id, cache_key))",
+		);
+		this.db.exec(`
+			CREATE TRIGGER IF NOT EXISTS thread_baseline_insert AFTER INSERT ON threads WHEN NEW.baseline_manifest_json IS NOT NULL
+			BEGIN UPDATE threads SET baseline_id=json_extract(NEW.baseline_manifest_json,'$.baselineId') WHERE thread_id=NEW.thread_id; END;
+			CREATE TRIGGER IF NOT EXISTS thread_baseline_change AFTER UPDATE OF baseline_manifest_json ON threads
+			WHEN OLD.baseline_manifest_json IS NOT NEW.baseline_manifest_json
+			BEGIN UPDATE threads SET baseline_id=json_extract(NEW.baseline_manifest_json,'$.baselineId') WHERE thread_id=NEW.thread_id; END;
+		`);
 		ensureColumns("thread_findings", [["category", "TEXT"]]);
 		ensureColumns("findings", [
 			["category", "TEXT"],
@@ -1261,10 +1296,18 @@ export class SqliteStore {
 					spec.createdAt,
 					now,
 				);
-			const opts: { maxRepairRounds?: number; enableLlmRedCritic?: boolean; workspaceId?: string } = {};
+			const opts: {
+				includeOptimizations?: boolean;
+				enableForbiddenIp?: boolean;
+				maxRepairRounds?: number;
+				enableLlmRedCritic?: boolean;
+				workspaceId?: string;
+			} = {};
 			if (spec.maxRepairRounds !== undefined) {
 				opts.maxRepairRounds = spec.maxRepairRounds;
 			}
+			if (spec.includeOptimizations) opts.includeOptimizations = true;
+			if (spec.enableForbiddenIp) opts.enableForbiddenIp = true;
 			if (spec.enableLlmRedCritic !== undefined) {
 				opts.enableLlmRedCritic = spec.enableLlmRedCritic;
 			}
@@ -1336,6 +1379,8 @@ export class SqliteStore {
 			? (JSON.parse(optsRow.value) as {
 					maxRepairRounds?: number;
 					enableLlmRedCritic?: boolean;
+					includeOptimizations?: boolean;
+					enableForbiddenIp?: boolean;
 					workspaceId?: string;
 				})
 			: undefined;
@@ -1353,6 +1398,8 @@ export class SqliteStore {
 			defaultModelId: row.default_model_id,
 			requireBlueprintApproval: row.require_blueprint_approval === 1,
 			...(opts?.maxRepairRounds !== undefined ? { maxRepairRounds: opts.maxRepairRounds } : {}),
+			...(opts?.includeOptimizations ? { includeOptimizations: true } : {}),
+			...(opts?.enableForbiddenIp ? { enableForbiddenIp: true } : {}),
 			...(opts?.enableLlmRedCritic !== undefined ? { enableLlmRedCritic: opts.enableLlmRedCritic } : {}),
 			status: row.status,
 			revision: row.revision,
@@ -1959,8 +2006,8 @@ export class SqliteStore {
 				`INSERT OR IGNORE INTO campaign_usage_samples (
 					campaign_id, sector_id, turn_id, attempt_id, phase, member_id, provider_id, model_id,
 					input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, total_tokens,
-					cost_usd, duration_ms, generation_ms, timed_output_tokens, provider_call_id, usage_available, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					cost_usd, duration_ms, generation_ms, timed_output_tokens, provider_call_id, usage_available, pricing_unknown_tokens, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				sample.campaignId,
@@ -1982,6 +2029,7 @@ export class SqliteStore {
 				sample.timedOutputTokens !== undefined ? Math.max(0, Math.round(sample.timedOutputTokens)) : null,
 				sample.providerCallId ?? null,
 				usageAvailable,
+				sample.pricingUnknownTokens ?? null,
 				now,
 			);
 		return Number(res.changes) > 0;
@@ -2154,6 +2202,7 @@ export class SqliteStore {
 			output_tokens: number;
 			total_tokens: number;
 			cost_usd: number;
+			pricing_unknown_tokens?: number | null;
 			duration_ms: number | null;
 			generation_ms: number | null;
 			timed_output_tokens: number | null;
@@ -2166,6 +2215,7 @@ export class SqliteStore {
 		let outputTokens = 0;
 		let totalTokens = 0;
 		let totalCostUsd = 0;
+		let pricingUnknownTokens = 0;
 		let totalDurationMs = 0;
 		let totalGenerationMs = 0;
 		let timedOutputTokens = 0;
@@ -2177,6 +2227,7 @@ export class SqliteStore {
 			outputTokens += Number(row.output_tokens) || 0;
 			totalTokens += Number(row.total_tokens) || 0;
 			totalCostUsd += Number(row.cost_usd) || 0;
+			pricingUnknownTokens += row.pricing_unknown_tokens ?? (row.cost_usd > 0 ? 0 : row.total_tokens);
 			totalDurationMs += Number(row.duration_ms) || 0;
 			const genMs = Number(row.generation_ms) || 0;
 			const timedOut = Number(row.timed_output_tokens) || 0;
@@ -2188,6 +2239,7 @@ export class SqliteStore {
 
 		return {
 			steps: rows.length,
+			pricingUnknownTokens,
 			inputTokens,
 			cacheReadTokens,
 			cacheWriteTokens,
@@ -2207,7 +2259,7 @@ export class SqliteStore {
 		const rows = this.db
 			.prepare(
 				`SELECT input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, total_tokens,
-					cost_usd, duration_ms, generation_ms, timed_output_tokens
+					cost_usd, pricing_unknown_tokens, duration_ms, generation_ms, timed_output_tokens
 				FROM campaign_usage_samples WHERE campaign_id = ?`,
 			)
 			.all(campaignId) as unknown as Array<{
@@ -2247,7 +2299,7 @@ export class SqliteStore {
 		const rows = this.db
 			.prepare(
 				`SELECT sector_id, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, total_tokens,
-					cost_usd, duration_ms, generation_ms, timed_output_tokens
+					cost_usd, pricing_unknown_tokens, duration_ms, generation_ms, timed_output_tokens
 				FROM campaign_usage_samples WHERE campaign_id = ? AND sector_id IS NOT NULL`,
 			)
 			.all(campaignId) as unknown as Array<{
@@ -2280,7 +2332,7 @@ export class SqliteStore {
 		const rows = this.db
 			.prepare(
 				`SELECT phase, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, total_tokens,
-					cost_usd, duration_ms, generation_ms, timed_output_tokens
+					cost_usd, pricing_unknown_tokens, duration_ms, generation_ms, timed_output_tokens
 				FROM campaign_usage_samples WHERE campaign_id = ?`,
 			)
 			.all(campaignId) as unknown as Array<{
@@ -2313,7 +2365,7 @@ export class SqliteStore {
 		const rows = this.db
 			.prepare(
 				`SELECT turn_id, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, total_tokens,
-					cost_usd, duration_ms, generation_ms, timed_output_tokens
+					cost_usd, pricing_unknown_tokens, duration_ms, generation_ms, timed_output_tokens
 				FROM campaign_usage_samples WHERE campaign_id = ? AND turn_id IS NOT NULL`,
 			)
 			.all(campaignId) as unknown as Array<{
@@ -3145,6 +3197,7 @@ export class SqliteStore {
 
 	private mapRedBlueCheckRunRow(row: Record<string, unknown>): RedBlueCheckRun {
 		return {
+			...(row.audit_json ? JSON.parse(String(row.audit_json)) : {}),
 			checkRunId: String(row.check_run_id),
 			conversationId: String(row.conversation_id),
 			reviewRunId: String(row.review_run_id),
@@ -3173,8 +3226,8 @@ export class SqliteStore {
 				`INSERT OR REPLACE INTO red_blue_check_runs (
 					check_run_id, conversation_id, review_run_id, round, revision, source, check_key, title, status,
 					command, args_json, cwd_label, exit_code, duration_ms, summary, output_excerpt, finding_ids_json,
-					started_at, completed_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					started_at, completed_at, audit_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				run.checkRunId,
@@ -3196,13 +3249,18 @@ export class SqliteStore {
 				JSON.stringify(run.findingIds),
 				run.startedAt,
 				run.completedAt ?? null,
+				run.runtimeEvidence || run.staging
+					? JSON.stringify({ runtimeEvidence: run.runtimeEvidence, staging: run.staging })
+					: null,
 			);
 		return run;
 	}
 
 	listRedBlueCheckRuns(conversationId: string, limit = 100): RedBlueCheckRun[] {
 		const rows = this.db
-			.prepare("SELECT * FROM red_blue_check_runs WHERE conversation_id = ? ORDER BY rowid ASC LIMIT ?")
+			.prepare(
+				"SELECT * FROM (SELECT *, rowid AS event_order FROM red_blue_check_runs WHERE conversation_id = ? ORDER BY rowid DESC LIMIT ?) ORDER BY event_order",
+			)
 			.all(conversationId, Math.max(1, limit)) as unknown as Array<Record<string, unknown>>;
 		return rows.map((r) => this.mapRedBlueCheckRunRow(r));
 	}
@@ -3285,6 +3343,7 @@ export class SqliteStore {
 
 	deleteConversationRedBlueData(conversationId: string): void {
 		this.db.prepare("DELETE FROM red_blue_check_runs WHERE conversation_id = ?").run(conversationId);
+		this.db.prepare("DELETE FROM runtime_probe_receipts WHERE owner_id=?").run(conversationId);
 		this.db.prepare("DELETE FROM red_blue_messages WHERE conversation_id = ?").run(conversationId);
 	}
 
@@ -4499,7 +4558,12 @@ export class SqliteStore {
 			workingDir: String(row.working_dir),
 			...(row.worktree_branch ? { worktreeBranch: String(row.worktree_branch) } : {}),
 			...(row.base_commit ? { baseCommit: String(row.base_commit) } : {}),
-			...(row.baseline_manifest_json ? { baselineManifestJson: String(row.baseline_manifest_json) } : {}),
+			...(row.baseline_manifest_json
+				? {
+						baselineId: row.baseline_id ? String(row.baseline_id) : undefined,
+						baselineManifestJson: String(row.baseline_manifest_json),
+					}
+				: {}),
 			sessionFile: String(row.session_file),
 			status: row.status as ThreadStatus,
 			version: Number(row.version),
@@ -6036,6 +6100,35 @@ export class SqliteStore {
 		});
 	}
 
+	saveThreadApplyJournal(
+		thread: ThreadRecord,
+		operationId: string,
+		mountRoot: string,
+		files: ThreadApplyPreimage[],
+	): void {
+		this.db
+			.prepare("INSERT INTO thread_apply_journals VALUES(?,?,?,?,?)")
+			.run(thread.threadId, operationId, thread.workspaceId, mountRoot, JSON.stringify(files));
+	}
+
+	listThreadApplyJournals(workspaceId?: string) {
+		const rows = this.db
+			.prepare("SELECT * FROM thread_apply_journals WHERE (? IS NULL OR workspace_id=?)")
+			.all(workspaceId ?? null, workspaceId ?? null);
+		return rows.map((row) => ({
+			threadId: String(row.thread_id),
+			operationId: String(row.operation_id),
+			mountRoot: String(row.mount_root),
+			files: JSON.parse(String(row.preimages)) as ThreadApplyPreimage[],
+		}));
+	}
+
+	clearThreadApplyJournal(threadId: string, operationId: string): void {
+		this.db
+			.prepare("DELETE FROM thread_apply_journals WHERE thread_id=? AND operation_id=?")
+			.run(threadId, operationId);
+	}
+
 	getThreadApplyOp(
 		threadId: string,
 		operationId: string,
@@ -6607,9 +6700,136 @@ export class SqliteStore {
 		return details.map((d) => this.toPublicTurnCheckpoint(d));
 	}
 
+	saveTurnMutationReceipts(thread: ThreadRecord, turnId: string): void {
+		const cp = this.getTurnCheckpointByTurnId(thread.threadId, turnId);
+		const insert = this.db.prepare(`INSERT OR IGNORE INTO thread_mutation_receipts
+			(receipt_id, workspace_id, thread_id, turn_id, baseline_id, path, before_hash, after_hash, op, origin, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+		for (const file of cp?.files ?? []) {
+			for (const [index, mutation] of (file.mutations ?? []).entries()) {
+				if (mutation.beforeHash === mutation.afterHash) continue;
+				insert.run(
+					JSON.stringify([turnId, file.relPath, index]),
+					thread.workspaceId,
+					thread.threadId,
+					turnId,
+					thread.baselineId ?? thread.threadId,
+					file.relPath,
+					mutation.beforeHash ?? null,
+					mutation.afterHash ?? null,
+					!mutation.afterHash ? "deleted" : !mutation.beforeHash ? "added" : "modified",
+					mutation.origin,
+					new Date().toISOString(),
+				);
+			}
+		}
+	}
+
+	listArtifacts(thread: ThreadRecord, turnId?: string): TurnDeliveryFileRecord[] {
+		const params = [thread.threadId, thread.baselineId ?? thread.threadId];
+		if (turnId !== undefined) params.push(turnId);
+		const rows = this.db
+			.prepare(`SELECT path,before_hash,after_hash FROM thread_mutation_receipts
+			WHERE thread_id=? AND baseline_id=? AND state='active' ${turnId === undefined ? "" : "AND turn_id=?"} ORDER BY seq`)
+			.all(...params);
+		const aggregate = new Map<string, { before: string | null; after: string | null }>();
+		for (const row of rows) {
+			const path = String(row.path);
+			const current = aggregate.get(path);
+			if (current) current.after = row.after_hash as string | null;
+			else aggregate.set(path, { before: row.before_hash as string | null, after: row.after_hash as string | null });
+		}
+		const files: TurnDeliveryFileRecord[] = [];
+		for (const [path, hashes] of aggregate) {
+			if (hashes.before === hashes.after) continue;
+			files.push({
+				path,
+				action: !hashes.after ? "deleted" : !hashes.before ? "added" : "modified",
+				location: thread.sandboxMode === "worktree" ? "isolated" : "workspace",
+			});
+		}
+		return files.sort((a, b) => a.path.localeCompare(b.path));
+	}
+
+	getRuntimeProbeReceipt(ownerId: string, key: string): string | undefined {
+		const row = this.db
+			.prepare("SELECT result_json FROM runtime_probe_receipts WHERE owner_id=? AND cache_key=?")
+			.get(ownerId, key);
+		return row ? String(row.result_json) : undefined;
+	}
+
+	saveRuntimeProbeReceipt(ownerId: string, key: string, result: string): void {
+		this.db.prepare("INSERT OR REPLACE INTO runtime_probe_receipts VALUES (?, ?, ?)").run(ownerId, key, result);
+	}
+
+	getVerificationReceipt(threadId: string, key: string): string | undefined {
+		const row = this.db
+			.prepare("SELECT receipt_json FROM thread_verification_receipts WHERE thread_id=? AND cache_key=?")
+			.get(threadId, key);
+		return row ? String(row.receipt_json) : undefined;
+	}
+
+	saveVerificationReceipt(threadId: string, key: string, json: string): void {
+		this.db
+			.prepare(
+				"INSERT OR REPLACE INTO thread_verification_receipts SELECT thread_id, ?, ? FROM threads WHERE thread_id=?",
+			)
+			.run(key, json, threadId);
+	}
+
+	getAutoConvergeSetting(): boolean {
+		return this.db.prepare("SELECT value FROM meta WHERE key='red_blue_auto_converge'").get()?.value === "1";
+	}
+
+	setAutoConvergeSetting(enabled: boolean): void {
+		this.db
+			.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES('red_blue_auto_converge',?)")
+			.run(enabled ? "1" : "0");
+	}
+
+	getReviewBudget(thread: ThreadRecord, enabled: boolean) {
+		const row = this.db.prepare("SELECT * FROM thread_review_budget WHERE thread_id=?").get(thread.threadId);
+		return {
+			reviewChainId: row ? String(row.chain_id) : undefined,
+			revision: row ? Number(row.revision) : (thread.revision ?? 0),
+			roundsSpent: Number(row?.rounds_spent ?? 0),
+			maxRounds: enabled ? Number(row?.max_rounds ?? 2) : 0,
+			cancelled: Boolean(row?.cancelled),
+		};
+	}
+
+	beginReviewChain(thread: ThreadRecord, restart = false): void {
+		this.db
+			.prepare(`INSERT INTO thread_review_budget (thread_id,chain_id,revision) VALUES (?,?,?)
+			ON CONFLICT(thread_id) ${restart ? "DO UPDATE SET chain_id=excluded.chain_id,revision=excluded.revision,rounds_spent=0,cancelled=0" : "DO NOTHING"}`)
+			.run(thread.threadId, randomUUID(), thread.revision ?? 0);
+	}
+
+	spendReviewRound(thread: ThreadRecord): boolean {
+		this.beginReviewChain(thread);
+		return (
+			this.db
+				.prepare(
+					"UPDATE thread_review_budget SET rounds_spent=rounds_spent+1,revision=? WHERE thread_id=? AND rounds_spent<MIN(max_rounds,2) AND cancelled=0",
+				)
+				.run(thread.revision ?? 0, thread.threadId).changes === 1
+		);
+	}
+
+	cancelReviewChain(thread: ThreadRecord): void {
+		this.beginReviewChain(thread);
+		this.db.prepare("UPDATE thread_review_budget SET cancelled=1 WHERE thread_id=?").run(thread.threadId);
+	}
+
 	markCheckpointsState(threadId: string, turnIds: readonly string[], state: TurnCheckpointState): number {
 		if (turnIds.length === 0) return 0;
 		const placeholders = turnIds.map(() => "?").join(", ");
+		if (state === "rewound")
+			this.db
+				.prepare(
+					`UPDATE thread_mutation_receipts SET state='rewound' WHERE thread_id=? AND turn_id IN (${placeholders})`,
+				)
+				.run(threadId, ...turnIds);
 		const res = this.db
 			.prepare(`UPDATE turn_checkpoints SET state = ? WHERE thread_id = ? AND turn_id IN (${placeholders})`)
 			.run(state, threadId, ...turnIds);

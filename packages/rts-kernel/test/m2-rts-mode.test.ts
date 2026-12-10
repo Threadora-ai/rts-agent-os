@@ -29,7 +29,8 @@ import {
 	type WorkerRunner,
 	WorkspacePublisher,
 } from "@rts/kernel";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
+import { startDesktopReviewProbe } from "./helpers/desktop-review-probe.ts";
 
 const tempDirs: string[] = [];
 
@@ -812,7 +813,10 @@ describe("Milestone 2: RTS Mode Mount Seeding, Apply Conflicts, Barracks Persist
 				createdAt: new Date().toISOString(),
 				updatedAt: new Date().toISOString(),
 			});
+			const browser = await startDesktopReviewProbe();
+			onTestFinished(browser.close);
 			coordRef = new CampaignCoordinator({
+				runtimeBrowserProbe: browser.probe,
 				campaignsRoot,
 				store,
 				leaseStore,
@@ -944,6 +948,7 @@ describe("Milestone 2: RTS Mode Mount Seeding, Apply Conflicts, Barracks Persist
 			);
 			observedCriticReadRoots = undefined;
 			const arena = new RedBlueArena({
+				runtimeBrowserProbe: browser.probe,
 				store,
 				publisher,
 				barracks,

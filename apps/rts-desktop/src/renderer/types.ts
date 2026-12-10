@@ -81,7 +81,7 @@ import type {
 	ThreadDiffFile,
 	ThreadEventEnvelope,
 	ThreadLastCompaction,
-	ThreadMessageRecord,
+	ThreadMessageRecord as KernelThreadMessageRecord,
 	ThreadModelCapabilities as KernelThreadModelCapabilities,
 	ThreadParallelPlanPayload,
 	ThreadParallelSectorPayload,
@@ -198,7 +198,6 @@ export type {
 	ThreadDiffFile,
 	ThreadEventEnvelope,
 	ThreadLastCompaction,
-	ThreadMessageRecord,
 	ThreadParallelPlanPayload,
 	ThreadParallelSectorPayload,
 	ThreadPlanState,
@@ -231,6 +230,8 @@ export type RedAuditCategory =
 	| "interaction_ux"
 	| "architecture_perf";
 
+export type UsageCostStatus = "priced" | "partial" | "unknown";
+
 export interface UsageBucket {
 	inputTokens: number;
 	cacheReadTokens: number;
@@ -238,6 +239,8 @@ export interface UsageBucket {
 	outputTokens: number;
 	totalTokens: number;
 	costUsd: number;
+	costStatus?: UsageCostStatus;
+	pricingUnknownTokens?: number;
 }
 
 export interface ThreadUsageSummary extends KernelThreadUsageSummary {
@@ -248,6 +251,8 @@ export interface ThreadUsageSummary extends KernelThreadUsageSummary {
 		visionBridge: UsageBucket;
 	};
 	estimatedCostCny?: number;
+	costStatus?: UsageCostStatus;
+	pricingUnknownTokens?: number;
 }
 
 export interface VerificationFinding extends KernelVerificationFinding {
@@ -274,16 +279,28 @@ export interface ThreadModelCapabilities extends KernelThreadModelCapabilities {
 	visionBridgeModel?: string;
 }
 
+export type ThreadArtifactScope = "turn" | "session" | "project";
+
+export interface RedBlueAutoConvergeBudget {
+	reviewChainId?: string;
+	revision?: number;
+	roundsSpent: number;
+	maxRounds: number;
+	cancelled?: boolean;
+}
+
 export interface ThreadRedBlueState extends Omit<KernelThreadRedBlueState, "findings"> {
 	criticProviderId?: string;
 	criticModelId?: string;
 	redThinkingLevel?: ThinkingLevel | null;
 	autoConvergeRound?: number;
 	autoConvergeMaxRounds?: number;
+	autoConvergeBudget?: RedBlueAutoConvergeBudget;
 	findings: VerificationFinding[];
 }
 
-export interface ThreadRecord extends KernelThreadRecord {
+export interface ThreadRecord extends Omit<KernelThreadRecord, "usage"> {
+	usage: ThreadUsageSummary;
 	redProviderId?: string | null;
 	redModelId?: string | null;
 	redThinkingLevel?: ThinkingLevel | null;
@@ -327,10 +344,23 @@ export interface TurnFollowUpSuggestion {
 
 export type TurnDeliverySummary = KernelTurnDeliverySummary & {
 	suggestions?: TurnFollowUpSuggestion[];
+	baselineId?: string;
+	revision?: number;
+	turnArtifacts?: TurnDeliveryFileRecord[];
 };
 
-export type ThreadSnapshot = KernelThreadSnapshot & {
+export interface ThreadMessageRecord extends Omit<KernelThreadMessageRecord, "delivery"> {
+	delivery?: TurnDeliverySummary;
+}
+
+export type ThreadSnapshot = Omit<KernelThreadSnapshot, "thread" | "messages" | "redBlue"> & {
+	thread: ThreadRecord;
+	messages: ThreadMessageRecord[];
+	redBlue?: ThreadRedBlueState;
 	pendingQuestions?: ThreadQuestionCard[];
+	baselineId?: string;
+	sessionArtifacts?: TurnDeliveryFileRecord[];
+	observedDiff?: ThreadDiffFile[];
 };
 
 export interface ToastItem {

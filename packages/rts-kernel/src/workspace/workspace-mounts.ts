@@ -1,13 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
+	closeSync,
 	cpSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
+	readSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	unlinkSync,
@@ -40,6 +44,120 @@ export class WorkspaceApplyConflictError extends Error {
 interface BaselineEntry {
 	hash: string;
 	size: number;
+	preview?: string;
+}
+
+interface WorkspaceBaseline {
+	baselineId: string;
+	workspaceId: string;
+	threadId: string;
+	mode: WorkspaceSandboxMode;
+	headCommit?: string;
+	capturedAt: string;
+	completeness: "complete" | "truncated";
+	entries: BaselineManifest;
+}
+
+function fingerprint(path: string): BaselineEntry {
+	const fd = openSync(path, "r");
+	const buf = Buffer.allocUnsafe(65536);
+	const digest = createHash("sha256");
+	let size = 0;
+	try {
+		for (let n = readSync(fd, buf); n; n = readSync(fd, buf)) {
+			size += n;
+			digest.update(buf.subarray(0, n));
+		}
+	} finally {
+		closeSync(fd);
+	}
+	return { hash: digest.digest("hex"), size };
+}
+
+function gitPaths(dir: string, prefix: string, base?: string): Set<string> {
+	const result = execGit(dir, ["status", "--porcelain", "-z", "-uall", "--", "."]);
+	if (!result.ok) throw new Error(result.stderr);
+	const paths = new Set<string>();
+	const add = (path: string) => {
+		if (path && (!prefix || path.startsWith(prefix + "/"))) paths.add(prefix ? path.slice(prefix.length + 1) : path);
+	};
+	const fields = result.stdout.split("\0");
+	for (let i = 0; i < fields.length; i++) {
+		const field = fields[i];
+		add(field.slice(3));
+		if (/[RC]/.test(field.slice(0, 2))) add(fields[++i]);
+	}
+	if (base) {
+		const diff = execGit(dir, ["diff", "--no-relative", "--no-renames", "--name-only", "-z", base, "--", "."]);
+		if (!diff.ok) throw new Error(diff.stderr);
+		for (const path of diff.stdout.split("\0")) add(path);
+	}
+	return paths;
+}
+
+function hasExactSpelling(dir: string, relativePath: string, absolutePath: string): boolean {
+	return (
+		process.platform !== "win32" ||
+		!existsSync(absolutePath) ||
+		relative(realpathSync.native(dir), realpathSync.native(absolutePath)).split(sep).join("/") === relativePath
+	);
+}
+
+function captureBaseline(
+	mount: WorkspaceMountRecord,
+	threadId: string,
+	mode: WorkspaceSandboxMode,
+	dir: string,
+	overlayPaths?: ReadonlySet<string>,
+): string {
+	const entries: BaselineManifest = Object.create(null);
+	let truncated = false;
+	if (mount.kind === "git" && mount.headCommit) {
+		const paths = gitPaths(dir, resolveGitRelPrefix(mount), mount.headCommit);
+		for (const path of overlayPaths ?? []) paths.add(path);
+		let previewBudget = 1024 * 1024;
+		for (const rel of paths) {
+			const path = assertNoSymlinkEscape(dir, rel);
+			if (!existsSync(path) || !statSync(path).isFile() || !hasExactSpelling(dir, rel, path)) {
+				entries[rel] = { hash: "", size: 0 };
+				continue;
+			}
+			const entry = fingerprint(path);
+			if (entry.size <= Math.min(previewBudget, MAX_DIFF_TEXT_BYTES)) {
+				entry.preview = readFileSync(path).toString("base64");
+				previewBudget -= entry.size;
+			}
+			entries[rel] = entry;
+		}
+	} else if (mount.kind !== "unbound") {
+		if (mount.kind === "git") gitPaths(dir, resolveGitRelPrefix(mount));
+		const files = listWorkspaceFiles(dir, 2001);
+		truncated = files.length > 2000;
+		let previewBudget = 1024 * 1024;
+		for (const file of files.slice(0, 2000)) {
+			const path = join(dir, file.path);
+			const entry = fingerprint(path);
+			if (mode === "direct" && entry.size <= Math.min(MAX_DIFF_TEXT_BYTES, previewBudget)) {
+				const bytes = readFileSync(path);
+				if (!isLikelyBinary(bytes)) {
+					entry.preview = bytes.toString("base64");
+					previewBudget -= bytes.length;
+				}
+			}
+			entries[file.path] = entry;
+		}
+	}
+	const baseline: WorkspaceBaseline = {
+		baselineId: randomUUID(),
+		threadId,
+		workspaceId: mount.workspaceId,
+		mode,
+		headCommit: mount.headCommit,
+		capturedAt: new Date().toISOString(),
+		completeness: truncated ? "truncated" : "complete",
+		entries,
+	};
+	return JSON.stringify(baseline);
 }
 
 export type BaselineManifest = Record<string, BaselineEntry>;
@@ -49,6 +167,7 @@ function execGit(cwd: string, args: readonly string[]): { ok: boolean; stdout: s
 		const stdout = execFileSync("git", args, {
 			cwd,
 			encoding: "utf8",
+			maxBuffer: 64 * 1024 * 1024,
 			stdio: ["ignore", "pipe", "pipe"],
 			windowsHide: true,
 		});
@@ -121,7 +240,7 @@ export function inspectLocalWorkspace(
 	const gitRoot = realpathSync(resolve(topRes.stdout));
 	const branchRes = execGit(rootPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
 	const headRes = execGit(rootPath, ["rev-parse", "HEAD"]);
-	const statusRes = execGit(rootPath, ["status", "--porcelain"]);
+	const statusRes = execGit(rootPath, ["status", "--porcelain", "-z", "-uall"]);
 
 	return {
 		name,
@@ -135,7 +254,7 @@ export function inspectLocalWorkspace(
 }
 
 export function buildDirectoryManifest(rootDir: string, maxFiles = 2000): BaselineManifest {
-	const manifest: BaselineManifest = {};
+	const manifest: BaselineManifest = Object.create(null);
 	let count = 0;
 
 	const walk = (relPrefix: string): void => {
@@ -151,13 +270,7 @@ export function buildDirectoryManifest(rootDir: string, maxFiles = 2000): Baseli
 			if (entry.isDirectory()) {
 				walk(rel);
 			} else if (entry.isFile()) {
-				const st = statSync(full);
-				if (st.size <= 2 * 1024 * 1024) {
-					const buf = readFileSync(full);
-					manifest[rel] = { hash: sha256Buffer(buf), size: st.size };
-				} else {
-					manifest[rel] = { hash: `size:${st.size}`, size: st.size };
-				}
+				manifest[rel] = fingerprint(full);
 				count += 1;
 			}
 		}
@@ -195,13 +308,10 @@ export function prepareThreadWorkspace(params: {
 } {
 	const { mount, threadId, sandboxMode, worktreesRoot } = params;
 	if (sandboxMode === "direct") {
-		if (mount.kind === "git" && mount.headCommit) {
-			return { workingDir: mount.rootPath, baseCommit: mount.headCommit };
-		}
-		const manifest = buildDirectoryManifest(mount.rootPath);
 		return {
 			workingDir: mount.rootPath,
-			baselineManifestJson: JSON.stringify(manifest),
+			baseCommit: mount.headCommit,
+			baselineManifestJson: captureBaseline(mount, threadId, sandboxMode, mount.rootPath),
 		};
 	}
 
@@ -223,9 +333,33 @@ export function prepareThreadWorkspace(params: {
 		}
 		const relSub = relative(mount.gitRoot, mount.rootPath);
 		const effectiveWorkingDir = relSub && !relSub.startsWith("..") ? resolve(targetDir, relSub) : targetDir;
+		mkdirSync(effectiveWorkingDir, { recursive: true });
+		// Include the user's uncommitted working bytes in the isolated starting snapshot.
+		const overlay = gitPaths(mount.rootPath, resolveGitRelPrefix(mount), mount.headCommit);
+		const shadow = join(worktreesRoot, threadId + ".base");
+		if (existsSync(shadow)) throw new Error("Shadow baseline already exists: " + shadow);
+		const sources = new Map<string, string>();
+		for (const path of overlay) {
+			const src = assertNoSymlinkEscape(mount.rootPath, path);
+			const dest = assertNoSymlinkEscape(effectiveWorkingDir, path);
+			if (existsSync(src) && statSync(src).isFile() && hasExactSpelling(mount.rootPath, path, src)) {
+				sources.set(path, src);
+			} else if (existsSync(dest) && lstatSync(dest).isFile() && hasExactSpelling(effectiveWorkingDir, path, dest)) {
+				unlinkSync(dest);
+			}
+		}
+		for (const [path, src] of sources) {
+			const dest = assertNoSymlinkEscape(effectiveWorkingDir, path);
+			const saved = join(shadow, path);
+			mkdirSync(dirname(dest), { recursive: true });
+			mkdirSync(dirname(saved), { recursive: true });
+			cpSync(src, dest);
+			cpSync(dest, saved);
+		}
 		return {
 			workingDir: realpathSync(effectiveWorkingDir),
 			worktreeBranch: branchName,
+			baselineManifestJson: captureBaseline(mount, threadId, sandboxMode, effectiveWorkingDir, overlay),
 			baseCommit: mount.headCommit,
 		};
 	}
@@ -235,11 +369,10 @@ export function prepareThreadWorkspace(params: {
 		throw new Error(`Shadow baseline already exists for thread ${threadId}: ${baseCopyDir}`);
 	}
 	copyDirectoryFiltered(mount.rootPath, targetDir);
-	copyDirectoryFiltered(mount.rootPath, baseCopyDir);
-	const manifest = buildDirectoryManifest(targetDir);
+	copyDirectoryFiltered(targetDir, baseCopyDir);
 	return {
 		workingDir: realpathSync(targetDir),
-		baselineManifestJson: JSON.stringify(manifest),
+		baselineManifestJson: captureBaseline({ ...mount, kind: "folder" }, threadId, sandboxMode, targetDir),
 	};
 }
 
@@ -303,30 +436,16 @@ function buildUnifiedDiffEntry(
 	};
 }
 
-function parsePorcelainStatusLine(rawLine: string): { code: string; relPath: string } | undefined {
-	if (rawLine.length < 4) return undefined;
-	const code = rawLine.slice(0, 2);
-	let pathPart = rawLine.slice(3).trim();
-	if (pathPart.startsWith('"') && pathPart.endsWith('"')) {
-		pathPart = pathPart.slice(1, -1);
-	}
-	const arrowIdx = pathPart.indexOf(" -> ");
-	if (arrowIdx >= 0) {
-		pathPart = pathPart.slice(arrowIdx + 4);
-	}
-	return { code, relPath: pathPart.split(sep).join("/") };
-}
-
 function gitShowFileBuffer(gitRoot: string, commit: string, repoRelPath: string): Buffer | undefined {
-	try {
-		return execFileSync("git", ["show", `${commit}:${repoRelPath}`], {
-			cwd: gitRoot,
-			stdio: ["ignore", "pipe", "pipe"],
-			windowsHide: true,
-		});
-	} catch {
-		return undefined;
-	}
+	const object = commit + ":" + repoRelPath;
+	const size = execGit(gitRoot, ["cat-file", "-s", object]);
+	if (!size.ok) return undefined;
+	return execFileSync("git", ["cat-file", "blob", object], {
+		cwd: gitRoot,
+		maxBuffer: Math.max(1024 * 1024, Number(size.stdout) + 1),
+		stdio: ["ignore", "pipe", "pipe"],
+		windowsHide: true,
+	});
 }
 
 export function computeThreadDiff(params: {
@@ -341,78 +460,38 @@ export function computeThreadDiff(params: {
 	if (mount.kind === "unbound") return [];
 	if (!existsSync(workingDir)) return [];
 
+	const stored = JSON.parse(params.baselineManifestJson ?? "{}");
+	const envelope: WorkspaceBaseline | undefined = typeof stored.baselineId === "string" ? stored : undefined;
+	const baseline: BaselineManifest = Object.assign(Object.create(null), envelope?.entries ?? stored);
 	if (mount.kind === "git" && baseCommit && mount.gitRoot) {
-		const relPrefix = resolveGitRelPrefix(mount);
-		const toWorkAndRepoRel = (rawRepoPath: string): { workRel: string; repoRel: string } => {
-			const clean = rawRepoPath.split(sep).join("/").replace(/^\/+/, "");
-			const workRel = relPrefix && clean.startsWith(`${relPrefix}/`) ? clean.slice(relPrefix.length + 1) : clean;
-			const repoRel = relPrefix && !clean.startsWith(`${relPrefix}/`) ? `${relPrefix}/${workRel}` : clean;
-			return { workRel, repoRel };
-		};
-
-		const candidateMap = new Map<string, { workRel: string; repoRel: string; isUntracked: boolean }>();
-
-		// 1. Detect committed changes on the thread branch relative to pinned baseCommit.
-		const diffRes = execGit(workingDir, ["diff", "--name-status", baseCommit, "--", "."]);
-		if (diffRes.ok && diffRes.stdout) {
-			for (const line of diffRes.stdout.split(/\r?\n/)) {
-				if (!line.trim()) continue;
-				const parts = line.split("\t");
-				const st = parts[0] ?? "";
-				if (st.startsWith("R") && parts.length >= 3) {
-					const oldPaths = toWorkAndRepoRel(parts[1]);
-					const newPaths = toWorkAndRepoRel(parts[2]);
-					candidateMap.set(oldPaths.workRel, { ...oldPaths, isUntracked: false });
-					candidateMap.set(newPaths.workRel, { ...newPaths, isUntracked: false });
-				} else if (parts[1]) {
-					const mapped = toWorkAndRepoRel(parts[1]);
-					candidateMap.set(mapped.workRel, { ...mapped, isUntracked: false });
-				}
-			}
-		}
-
-		// 2. Overlay uncommitted & untracked working tree entries.
-		const statusRes = execGit(workingDir, ["status", "--porcelain", "-uall", "."]);
-		if (statusRes.ok && statusRes.stdout) {
-			for (const line of statusRes.stdout.split(/\r?\n/)) {
-				if (!line.trim()) continue;
-				const parsed = parsePorcelainStatusLine(line);
-				if (!parsed) continue;
-				const mapped = toWorkAndRepoRel(parsed.relPath);
-				candidateMap.set(mapped.workRel, {
-					...mapped,
-					isUntracked: parsed.code === "??",
-				});
-			}
-		}
-
-		if (candidateMap.size === 0) return [];
-
+		const prefix = resolveGitRelPrefix(mount);
+		const candidates = gitPaths(workingDir, prefix, baseCommit);
+		for (const path of Object.keys(baseline)) candidates.add(path);
 		const results: ThreadDiffFile[] = [];
-		for (const workRel of [...candidateMap.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
-			const entry = candidateMap.get(workRel)!;
-			const origBuf = gitShowFileBuffer(mount.gitRoot, baseCommit, entry.repoRel);
-			let modBuf: Buffer | undefined;
-			try {
-				const safePath = assertNoSymlinkEscape(workingDir, workRel);
-				if (existsSync(safePath) && statSync(safePath).isFile()) {
-					modBuf = readFileSync(safePath);
-				}
-			} catch {
-				modBuf = undefined;
-			}
-			if (!origBuf && !modBuf) continue;
-			if (origBuf && modBuf && origBuf.equals(modBuf)) continue;
-			const status: ThreadDiffFile["status"] =
-				origBuf === undefined ? "added" : modBuf === undefined ? "deleted" : "modified";
-			results.push(buildUnifiedDiffEntry(workRel, status, origBuf, modBuf));
+		for (const path of [...candidates].sort()) {
+			const entry = baseline[path];
+			const original = entry
+				? entry.preview !== undefined
+					? Buffer.from(entry.preview, "base64")
+					: undefined
+				: gitShowFileBuffer(mount.gitRoot, baseCommit, prefix ? prefix + "/" + path : path);
+			const beforeHash = entry ? entry.hash || undefined : original && sha256Buffer(original);
+			const current = assertNoSymlinkEscape(workingDir, path);
+			const spellingMatches = hasExactSpelling(workingDir, path, current);
+			const file =
+				spellingMatches && existsSync(current) && statSync(current).isFile() ? fingerprint(current) : undefined;
+			if (file?.hash === beforeHash) continue;
+			const status: ThreadDiffFile["status"] = !file ? "deleted" : !beforeHash ? "added" : "modified";
+			const modified = file && file.size <= MAX_DIFF_TEXT_BYTES ? readFileSync(current) : undefined;
+			const preview =
+				(beforeHash && !original) || (file && !modified)
+					? { path, status, additions: 0, deletions: 0, patch: "Content preview unavailable: " + path }
+					: buildUnifiedDiffEntry(path, status, original, modified);
+			results.push({ ...preview, beforeHash, afterHash: file?.hash });
 		}
 		return results;
 	}
 
-	const baseline: BaselineManifest = params.baselineManifestJson
-		? (JSON.parse(params.baselineManifestJson) as BaselineManifest)
-		: {};
 	const current = buildDirectoryManifest(workingDir);
 	const allPaths = new Set([...Object.keys(baseline), ...Object.keys(current)]);
 	const baseCopyDir =
@@ -420,36 +499,85 @@ export function computeThreadDiff(params: {
 
 	const diffs: ThreadDiffFile[] = [];
 	for (const relPath of [...allPaths].sort()) {
-		const prev = baseline[relPath];
-		const curr = current[relPath];
+		let prev = baseline[relPath];
+		const diskPath = assertNoSymlinkEscape(workingDir, relPath);
+		const curr =
+			current[relPath] ??
+			(prev && existsSync(diskPath) && statSync(diskPath).isFile() ? fingerprint(diskPath) : undefined);
+		if (!envelope && prev?.hash.startsWith("size:")) {
+			const shadow =
+				baseCopyDir && existsSync(baseCopyDir) ? assertNoSymlinkEscape(baseCopyDir, relPath) : undefined;
+			if (shadow && existsSync(shadow)) prev = fingerprint(shadow);
+			else if (prev.size === curr?.size)
+				continue; // Legacy direct baselines stored no original bytes.
+			else prev = { ...prev, hash: "" };
+		}
+		if (!prev && envelope?.completeness === "truncated") continue;
 		if (prev && curr && prev.hash === curr.hash) continue;
 
 		let origBuf: Buffer | undefined;
-		if (prev) {
-			const candidateOrig =
-				baseCopyDir && existsSync(join(baseCopyDir, relPath))
-					? join(baseCopyDir, relPath)
-					: join(mount.rootPath, relPath);
-			if (existsSync(candidateOrig) && statSync(candidateOrig).isFile()) {
-				origBuf = readFileSync(candidateOrig);
-			}
+		if (prev?.preview !== undefined) origBuf = Buffer.from(prev.preview, "base64");
+		else if (prev && prev.size <= MAX_DIFF_TEXT_BYTES && baseCopyDir && existsSync(join(baseCopyDir, relPath))) {
+			origBuf = readFileSync(assertNoSymlinkEscape(baseCopyDir, relPath));
 		}
-
-		let modBuf: Buffer | undefined;
-		if (curr) {
-			const safeCur = assertNoSymlinkEscape(workingDir, relPath);
-			if (existsSync(safeCur) && statSync(safeCur).isFile()) {
-				modBuf = readFileSync(safeCur);
-			}
-		}
+		const modBuf = curr && curr.size <= MAX_DIFF_TEXT_BYTES ? readFileSync(diskPath) : undefined;
 
 		const status: ThreadDiffFile["status"] = !prev ? "added" : !curr ? "deleted" : "modified";
-		diffs.push(buildUnifiedDiffEntry(relPath, status, origBuf, modBuf));
+		if (origBuf && sha256Buffer(origBuf) !== prev?.hash) origBuf = undefined;
+		const preview =
+			(prev && !origBuf) || (curr && !modBuf)
+				? { path: relPath, status, additions: 0, deletions: 0, patch: "Content preview unavailable: " + relPath }
+				: buildUnifiedDiffEntry(relPath, status, origBuf, modBuf);
+		diffs.push({ ...preview, beforeHash: prev?.hash || undefined, afterHash: curr?.hash });
 	}
 	return diffs;
 }
 
+export interface ThreadApplyPreimage {
+	path: string;
+	before?: string;
+	beforeHash?: string;
+	afterHash?: string;
+}
+
+function replaceApplyFile(path: string, bytes?: Buffer): void {
+	if (bytes === undefined) {
+		unlinkSync(path);
+		return;
+	}
+	mkdirSync(dirname(path), { recursive: true });
+	const temporary = join(dirname(path), ".rts-apply-" + randomUUID());
+	try {
+		writeFileSync(temporary, bytes, {
+			flag: "wx",
+			flush: true,
+			mode: existsSync(path) ? statSync(path).mode : undefined,
+		});
+		renameSync(temporary, path);
+	} finally {
+		if (existsSync(temporary)) unlinkSync(temporary);
+	}
+}
+
+export function restoreThreadApply(root: string, files: readonly ThreadApplyPreimage[]): void {
+	const restore: ThreadApplyPreimage[] = [];
+	for (const file of files) {
+		const path = assertNoSymlinkEscape(root, file.path, { checkHardLinks: true });
+		const hash = existsSync(path) ? fingerprint(path).hash : undefined;
+		if (hash === file.beforeHash) continue;
+		if (hash !== file.afterHash) throw new WorkspaceApplyConflictError([file.path]);
+		restore.push(file);
+	}
+	for (const file of restore.reverse()) {
+		const path = assertNoSymlinkEscape(root, file.path, { checkHardLinks: true });
+		if ((existsSync(path) ? fingerprint(path).hash : undefined) !== file.afterHash)
+			throw new WorkspaceApplyConflictError([file.path]);
+		replaceApplyFile(path, file.before === undefined ? undefined : Buffer.from(file.before, "base64"));
+	}
+}
+
 export function applyThreadChanges(params: {
+	onPrepared?: (files: ThreadApplyPreimage[]) => void;
 	mount: WorkspaceMountRecord;
 	workingDir: string;
 	sandboxMode: WorkspaceSandboxMode;
@@ -459,7 +587,7 @@ export function applyThreadChanges(params: {
 	threadId?: string;
 	selectedPaths?: readonly string[];
 }): { appliedPaths: string[] } {
-	const { mount, workingDir, sandboxMode, baseCommit } = params;
+	const { mount, workingDir, sandboxMode } = params;
 	if (sandboxMode === "direct") {
 		const diffs = computeThreadDiff(params);
 		return { appliedPaths: diffs.map((d) => d.path) };
@@ -476,10 +604,6 @@ export function applyThreadChanges(params: {
 	}
 
 	const conflicts: string[] = [];
-	const relPrefix = resolveGitRelPrefix(mount);
-	const baseline: BaselineManifest = params.baselineManifestJson
-		? (JSON.parse(params.baselineManifestJson) as BaselineManifest)
-		: {};
 
 	for (const item of targetDiffs) {
 		const destSafe = assertNoSymlinkEscape(mount.rootPath, item.path);
@@ -491,68 +615,44 @@ export function applyThreadChanges(params: {
 				continue;
 			}
 		}
-		const destHash = destExists ? sha256Buffer(readFileSync(destSafe)) : undefined;
-
-		if (mount.kind === "git" && baseCommit && mount.gitRoot) {
-			const repoRel = relPrefix ? `${relPrefix}/${item.path}` : item.path;
-			const baseBuf = gitShowFileBuffer(mount.gitRoot, baseCommit, repoRel);
-			const baseHash = baseBuf ? sha256Buffer(baseBuf) : undefined;
-			if (destHash !== baseHash) {
-				conflicts.push(item.path);
-			}
-		} else {
-			const baseHash = baseline[item.path]?.hash;
-			if (destHash !== baseHash) {
-				conflicts.push(item.path);
-			}
-		}
+		const destHash = destExists ? fingerprint(destSafe).hash : undefined;
+		if (destHash !== item.beforeHash) conflicts.push(item.path);
 	}
 
 	if (conflicts.length > 0) {
 		throw new WorkspaceApplyConflictError(conflicts);
 	}
 
-	const appliedPaths: string[] = [];
-	const rollbackStack: Array<{ destSafe: string; prevBytes?: Buffer }> = [];
+	const files = targetDiffs.map((item) => {
+		const dest = assertNoSymlinkEscape(mount.rootPath, item.path, { checkHardLinks: true });
+		const before = existsSync(dest) ? readFileSync(dest) : undefined;
+		const next = item.status === "deleted" ? undefined : readFileSync(assertNoSymlinkEscape(workingDir, item.path));
+		const beforeHash = before && sha256Buffer(before);
+		const afterHash = next && sha256Buffer(next);
+		if (beforeHash !== item.beforeHash || afterHash !== item.afterHash)
+			throw new WorkspaceApplyConflictError([item.path]);
+		return { preimage: { path: item.path, before: before?.toString("base64"), beforeHash, afterHash }, next };
+	});
+	const preimages = files.map((file) => file.preimage);
+	params.onPrepared?.(preimages);
+	const applied: ThreadApplyPreimage[] = [];
 	try {
-		for (const item of targetDiffs) {
-			const destSafe = assertNoSymlinkEscape(mount.rootPath, item.path);
-			const hadPrev = existsSync(destSafe);
-			const prevBytes = hadPrev ? readFileSync(destSafe) : undefined;
-			if (item.status === "deleted") {
-				if (hadPrev) {
-					unlinkSync(destSafe);
-					rollbackStack.push({ destSafe, prevBytes });
-				}
-			} else {
-				const srcSafe = assertNoSymlinkEscape(workingDir, item.path);
-				mkdirSync(dirname(destSafe), { recursive: true });
-				writeFileSync(destSafe, readFileSync(srcSafe));
-				rollbackStack.push({ destSafe, prevBytes });
-			}
-			appliedPaths.push(item.path);
+		for (const { preimage, next } of files) {
+			const dest = assertNoSymlinkEscape(mount.rootPath, preimage.path, { checkHardLinks: true });
+			if ((existsSync(dest) ? fingerprint(dest).hash : undefined) !== preimage.beforeHash)
+				throw new WorkspaceApplyConflictError([preimage.path]);
+			replaceApplyFile(dest, next);
+			applied.push(preimage);
 		}
 	} catch (error) {
-		for (let i = rollbackStack.length - 1; i >= 0; i -= 1) {
-			const undo = rollbackStack[i];
-			try {
-				if (undo.prevBytes !== undefined) {
-					mkdirSync(dirname(undo.destSafe), { recursive: true });
-					writeFileSync(undo.destSafe, undo.prevBytes);
-				} else if (existsSync(undo.destSafe)) {
-					unlinkSync(undo.destSafe);
-				}
-			} catch {
-				// Best-effort rollback
-			}
-		}
+		restoreThreadApply(mount.rootPath, applied);
 		throw error;
 	}
-
-	return { appliedPaths };
+	return { appliedPaths: applied.map((file) => file.path) };
 }
 
 export function discardThreadChanges(params: {
+	baselineManifestJson?: string;
 	mount: WorkspaceMountRecord;
 	workingDir: string;
 	sandboxMode: WorkspaceSandboxMode;
@@ -570,8 +670,31 @@ export function discardThreadChanges(params: {
 	if (!existsSync(workingDir)) return;
 
 	if (mount.kind === "git" && baseCommit) {
-		execGit(workingDir, ["reset", "--hard", baseCommit]);
-		execGit(workingDir, ["clean", "-fd"]);
+		const stored = JSON.parse(params.baselineManifestJson ?? "{}") as Partial<WorkspaceBaseline>;
+		const entries = Object.entries(stored.entries ?? {});
+		const shadow = params.worktreesRoot && params.threadId && join(params.worktreesRoot, params.threadId + ".base");
+		for (const [path, entry] of entries) {
+			if (entry.hash && (!shadow || fingerprint(assertNoSymlinkEscape(shadow, path)).hash !== entry.hash))
+				throw new Error("Cannot restore baseline bytes for " + path);
+		}
+		for (const args of [
+			["reset", "--hard", baseCommit],
+			["clean", "-fd"],
+		]) {
+			const result = execGit(workingDir, args);
+			if (!result.ok) throw new Error(result.stderr);
+		}
+		for (const [path, entry] of entries) {
+			const dest = assertNoSymlinkEscape(workingDir, path);
+			if (!entry.hash && existsSync(dest) && hasExactSpelling(workingDir, path, dest) && lstatSync(dest).isFile())
+				unlinkSync(dest);
+		}
+		for (const [path, entry] of entries) {
+			if (!entry.hash || !shadow) continue;
+			const dest = assertNoSymlinkEscape(workingDir, path);
+			mkdirSync(dirname(dest), { recursive: true });
+			cpSync(assertNoSymlinkEscape(shadow, path), dest);
+		}
 		return;
 	}
 

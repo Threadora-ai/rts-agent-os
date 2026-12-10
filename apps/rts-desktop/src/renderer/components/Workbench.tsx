@@ -5,11 +5,20 @@ import type {
 	PreviewState,
 	RedBlueCheckRun,
 	StreamingDraft,
+	ThreadArtifactScope,
 	ThreadDiffFile,
 	ThreadMessageRecord,
 	ThreadRecord,
 	ThreadToolCallRecord,
+	TurnDeliveryFileRecord,
 } from "../types.ts";
+import {
+	buildPreviewCandidateGroups,
+	extractLatestTurnArtifacts,
+	extractSessionArtifacts,
+	normalizeRelArtifactPath,
+	partitionWorkbenchFiles,
+} from "../utils/artifact-scope.ts";
 import { isDirectOpenAllowed } from "../utils/format.ts";
 import { CodeIcon, DiffIcon, ExternalIcon, EyeIcon, FolderIcon, TerminalIcon, XIcon } from "./Icons.tsx";
 import { highlightCodeNodes } from "./MarkdownView.tsx";
@@ -20,6 +29,8 @@ interface WorkbenchProps {
 	thread?: ThreadRecord;
 	diff: ThreadDiffFile[];
 	files: Array<{ path: string; size: number }>;
+	filesTruncated?: boolean;
+	sessionArtifacts?: TurnDeliveryFileRecord[];
 	messages: ThreadMessageRecord[];
 	streamingDraft?: StreamingDraft;
 	preview?: PreviewState;
@@ -119,6 +130,8 @@ export function Workbench({
 	thread,
 	diff,
 	files,
+	filesTruncated = false,
+	sessionArtifacts,
 	messages,
 	streamingDraft,
 	preview,
@@ -183,19 +196,44 @@ export function Workbench({
 	const totalAdditions = diff.reduce((sum, d) => sum + d.additions, 0);
 	const totalDeletions = diff.reduce((sum, d) => sum + d.deletions, 0);
 
-	const filteredFiles = useMemo(() => {
-		const q = fileFilter.trim().toLowerCase();
-		if (!q) return files;
-		return files.filter((f) => f.path.toLowerCase().includes(q));
-	}, [files, fileFilter]);
-
-	const htmlPreviewCandidates = useMemo(
-		() => files.filter((f) => /\.(html?|svg)$/i.test(f.path)).map((f) => f.path),
-		[files],
+	const turnArtifacts = useMemo(
+		() => extractLatestTurnArtifacts(messages, thread?.workingDir),
+		[messages, thread?.workingDir],
 	);
-	const sessionHtmlCandidates = useMemo(
-		() => diff.filter((d) => d.status !== "deleted" && /\.(html?|svg)$/i.test(d.path)).map((d) => d.path),
-		[diff],
+	const derivedSessionArtifacts = useMemo(
+		() =>
+			extractSessionArtifacts({
+				snapshotSessionArtifacts: sessionArtifacts,
+				messages,
+				workingDir: thread?.workingDir,
+			}),
+		[sessionArtifacts, messages, thread?.workingDir],
+	);
+
+	const [fileScope, setFileScope] = useState<ThreadArtifactScope>(() =>
+		derivedSessionArtifacts.length > 0 ? "session" : "project",
+	);
+
+	const partitionedFiles = useMemo(
+		() =>
+			partitionWorkbenchFiles({
+				turnArtifacts,
+				sessionArtifacts: derivedSessionArtifacts,
+				projectFiles: files,
+				scope: fileScope,
+				filter: fileFilter,
+			}),
+		[turnArtifacts, derivedSessionArtifacts, files, fileScope, fileFilter],
+	);
+
+	const previewGroups = useMemo(
+		() =>
+			buildPreviewCandidateGroups({
+				turnArtifacts,
+				sessionArtifacts: derivedSessionArtifacts,
+				projectFiles: files,
+			}),
+		[turnArtifacts, derivedSessionArtifacts, files],
 	);
 	const [previewEntry, setPreviewEntry] = useState<string>("");
 	const [previewViewport, setPreviewViewport] = useState<"fluid" | "desktop" | "mobile">("fluid");
@@ -206,6 +244,7 @@ export function Workbench({
 		setSelectedDiffPath(null);
 		setFileContent("");
 		setPreviewEntry("");
+		setFileScope(derivedSessionArtifacts.length > 0 ? "session" : "project");
 	}, [thread?.threadId]);
 
 	useEffect(() => {
@@ -215,23 +254,30 @@ export function Workbench({
 	}, [preview?.running, preview?.url, thread?.revision, thread?.status, diff.length, focusArtifact?.nonce]);
 
 	useEffect(() => {
-		if (previewEntry && !htmlPreviewCandidates.includes(previewEntry)) {
+		if (previewEntry && !previewGroups.allPaths.includes(previewEntry)) {
 			setPreviewEntry("");
 		}
-		if (!previewEntry && sessionHtmlCandidates.length > 0) {
-			const preferred =
-				sessionHtmlCandidates.find((p) => p.endsWith("index.html")) ?? sessionHtmlCandidates[0];
-			setPreviewEntry(preferred);
+		if (!previewEntry && previewGroups.recommendedAutoEntry) {
+			setPreviewEntry(previewGroups.recommendedAutoEntry);
 		}
-	}, [htmlPreviewCandidates, sessionHtmlCandidates, previewEntry]);
+	}, [previewGroups, previewEntry]);
 
 	useEffect(() => {
 		if (!focusArtifact) return;
+		const targetPath = normalizeRelArtifactPath(focusArtifact.path, thread?.workingDir);
 		if (focusArtifact.mode === "files") {
-			setSelectedFilePath(focusArtifact.path);
+			setSelectedFilePath(targetPath || focusArtifact.path);
+			const lower = (targetPath || focusArtifact.path).toLowerCase();
+			if (turnArtifacts.some((f) => f.path.toLowerCase() === lower)) {
+				setFileScope("turn");
+			} else if (derivedSessionArtifacts.some((f) => f.path.toLowerCase() === lower)) {
+				setFileScope("session");
+			} else {
+				setFileScope("project");
+			}
 			void onRefreshFiles();
 		} else if (focusArtifact.mode === "preview") {
-			setPreviewEntry(focusArtifact.path);
+			setPreviewEntry(targetPath || focusArtifact.path);
 			void onRefreshFiles();
 		}
 	}, [focusArtifact?.nonce]);
@@ -239,7 +285,16 @@ export function Workbench({
 	useEffect(() => {
 		if (!focusEvidence) return;
 		if (focusEvidence.kind === "code" && focusEvidence.relPath) {
-			setSelectedFilePath(focusEvidence.relPath);
+			const norm = normalizeRelArtifactPath(focusEvidence.relPath, thread?.workingDir);
+			setSelectedFilePath(norm || focusEvidence.relPath);
+			const lower = (norm || focusEvidence.relPath).toLowerCase();
+			if (turnArtifacts.some((f) => f.path.toLowerCase() === lower)) {
+				setFileScope("turn");
+			} else if (derivedSessionArtifacts.some((f) => f.path.toLowerCase() === lower)) {
+				setFileScope("session");
+			} else {
+				setFileScope("project");
+			}
 			onSelectTab("files");
 			void onRefreshFiles();
 		} else if (focusEvidence.kind === "diff" && focusEvidence.relPath) {
@@ -354,6 +409,9 @@ export function Workbench({
 							<span>{diff.length} 个改动文件</span>
 							<span className="diff-plus">+{totalAdditions}</span>
 							<span className="diff-minus">-{totalDeletions}</span>
+							{thread.sandboxMode !== "worktree" && (
+								<span className="wb-diff-mode-hint">原地写入 · 仅展示本会话变更</span>
+							)}
 						</div>
 						<div className="wb-diff-actions">
 							{thread.sandboxMode === "worktree" && (
@@ -467,6 +525,27 @@ export function Workbench({
 			{activeTab === "files" && (
 				<div className="wb-body wb-files-layout">
 					<div className="wb-file-sidebar">
+						<div className="wb-scope-pills" role="tablist" aria-label="文件视图范围">
+							{(
+								[
+									{ id: "turn" as const, label: "本轮", count: partitionedFiles.counts.turn },
+									{ id: "session" as const, label: "本会话", count: partitionedFiles.counts.session },
+									{ id: "project" as const, label: "项目文件", count: partitionedFiles.counts.project },
+								]
+							).map((tab) => (
+								<button
+									key={tab.id}
+									type="button"
+									role="tab"
+									aria-selected={fileScope === tab.id}
+									className={`wb-scope-pill ${fileScope === tab.id ? "is-active" : ""}`}
+									onClick={() => setFileScope(tab.id)}
+								>
+									<span>{tab.label}</span>
+									<span className="wb-scope-count">{tab.count}</span>
+								</button>
+							))}
+						</div>
 						<div className="wb-file-filter">
 							<input
 								placeholder="筛选路径…"
@@ -475,17 +554,37 @@ export function Workbench({
 							/>
 						</div>
 						<div className="wb-file-list">
-							{filteredFiles.map((f) => (
-								<button
-									key={f.path}
-									type="button"
-									className={`wb-file-item ${selectedFilePath === f.path ? "is-selected" : ""}`}
-									onClick={() => setSelectedFilePath(f.path)}
-									title={f.path}
-								>
-									{f.path}
-								</button>
-							))}
+							{partitionedFiles.items.length === 0 ? (
+								<div className="wb-file-empty">
+									{fileScope === "turn"
+										? "本轮还没有产出新文件，可切换「项目文件」查看目录存量。"
+										: fileScope === "session"
+											? "本会话暂无新写入，可切换「项目文件」查看目录存量。"
+											: "没有匹配的工作区文件。"}
+								</div>
+							) : (
+								partitionedFiles.items.map((f) => (
+									<button
+										key={`${f.scope}:${f.path}`}
+										type="button"
+										className={`wb-file-item ${selectedFilePath === f.path ? "is-selected" : ""}`}
+										onClick={() => setSelectedFilePath(f.path)}
+										title={f.path}
+									>
+										<span className="wb-file-item-path">{f.path}</span>
+										{f.action && (
+											<span className={`wb-file-item-badge act-${f.action}`}>
+												{f.action === "added" ? "新建" : f.action === "deleted" ? "删" : "改"}
+											</span>
+										)}
+									</button>
+								))
+							)}
+							{fileScope === "project" && filesTruncated && (
+								<div className="wb-file-truncated-note">
+									目录文件较多，仅显示前 500 项，可用上方筛选框定位。
+								</div>
+							)}
 						</div>
 					</div>
 					<div className="wb-code-viewer">
@@ -568,16 +667,38 @@ export function Workbench({
 					<div className="wb-diff-toolbar">
 						<div className="wb-preview-select">
 							<select value={previewEntry} onChange={(e) => setPreviewEntry(e.target.value)}>
-								{htmlPreviewCandidates.length === 0 ? (
+								{previewGroups.allPaths.length === 0 ? (
 									<option value="">目录内暂无 HTML / SVG 文件</option>
 								) : (
 									<>
 										<option value="">选择要预览的文件（默认不自动打开旧产物）</option>
-										{htmlPreviewCandidates.map((p) => (
-											<option key={p} value={p}>
-												{sessionHtmlCandidates.includes(p) ? `本轮 · ${p}` : `项目文件 · ${p}`}
-											</option>
-										))}
+										{previewGroups.turnPaths.length > 0 && (
+											<optgroup label="本轮新产物">
+												{previewGroups.turnPaths.map((p) => (
+													<option key={`turn:${p}`} value={p}>
+														{`本轮 · ${p}`}
+													</option>
+												))}
+											</optgroup>
+										)}
+										{previewGroups.sessionPaths.length > 0 && (
+											<optgroup label="本会话产物">
+												{previewGroups.sessionPaths.map((p) => (
+													<option key={`session:${p}`} value={p}>
+														{`本会话 · ${p}`}
+													</option>
+												))}
+											</optgroup>
+										)}
+										{previewGroups.projectPaths.length > 0 && (
+											<optgroup label="项目存量文件（历史）">
+												{previewGroups.projectPaths.map((p) => (
+													<option key={`project:${p}`} value={p}>
+														{`项目文件 · ${p}`}
+													</option>
+												))}
+											</optgroup>
+										)}
 									</>
 								)}
 							</select>
@@ -697,6 +818,26 @@ export function Workbench({
 											)}
 										</div>
 										<div className="wb-term-summary">{run.summary}</div>
+										{(run.runtimeEvidence || run.staging) && (
+											<div className="red-check-meta-chips">
+												{run.runtimeEvidence && (
+													<>
+														<span className="red-check-meta-chip">
+															入口: {run.runtimeEvidence.entryPath}
+														</span>
+														<span className="red-check-meta-chip">
+															{run.runtimeEvidence.reused ? "缓存复用" : "Chromium 实测"}
+														</span>
+													</>
+												)}
+												{run.staging && (
+													<span className="red-check-meta-chip">
+														{run.staging.mode === "scoped" ? "增量隔离" : "完整隔离"}{" "}
+														{run.staging.copiedFiles}/{run.staging.inventoryFiles} 文件
+													</span>
+												)}
+											</div>
+										)}
 										{run.command && (
 											<pre className="wb-term-args">{[run.command, ...(run.args ?? [])].join(" ")}</pre>
 										)}

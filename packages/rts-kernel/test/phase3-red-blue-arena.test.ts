@@ -601,8 +601,7 @@ describe("Phase 3 Evidence-Grounded Red-Blue Arena", () => {
 										kind: "replace",
 										path: "src/bug.js",
 										oldText: "export function run(code) { return String(code).trim(); }",
-										newText:
-											"// TODO: add strict validator\nexport function run(code) { return String(code).trim(); }",
+										newText: 'export function run(code) { throw new Error("not implemented"); }',
 									},
 								],
 							},

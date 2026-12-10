@@ -535,9 +535,9 @@ export function buildEcosystemSessionBundle(params: {
 		"read_mcp_resource",
 		...trustedMcpServers.map((srv) => `mcp__${srv.name.replace(/[^A-Za-z0-9_]/gu, "_")}__*`),
 	];
-	const mcpPromptSummaryLines = trustedMcpServers.map(
-		(srv) => `- \`${mcpNamespace(srv.name)}\` (exposure: ${srv.exposure})`,
-	);
+	const mcpPromptSummaryLines = trustedMcpServers
+		.map((srv) => `- \`${mcpNamespace(srv.name)}\` (exposure: ${srv.exposure})`)
+		.sort();
 
 	const createdTransports = new Set<McpTransport>();
 	const bundleRootsById = new Map(params.manifest.bundles.map((b) => [b.bundleId, b.stagedPath]));

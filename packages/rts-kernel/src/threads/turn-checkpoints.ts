@@ -18,6 +18,7 @@ import {
 import { dirname, join, resolve, sep } from "node:path";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import type {
+	ControlledMutation,
 	PendingRewindConflictRecord,
 	RewindRecoveryReport,
 	ThreadDiffFile,
@@ -405,10 +406,6 @@ export class TurnCheckpointManager {
 		if (!cp || cp.state !== "active") return;
 		const cmpRel = canonicalComparePath(relPath);
 		const existing = cp.files.find((f) => canonicalComparePath(f.relPath) === cmpRel);
-		if (existing) {
-			// Never overwrite the first preimage captured during this turn.
-			return;
-		}
 		const preMeta = preCaptured
 			? this.captureDiskSnapshot(workingDir, relPath, {
 					exists: preCaptured.hadOriginal,
@@ -417,11 +414,17 @@ export class TurnCheckpointManager {
 					identity: preCaptured.originalIdentity,
 				})
 			: this.captureDiskSnapshot(workingDir, relPath);
+		if (existing) {
+			existing.operationBefore = preMeta;
+			this.store.updateTurnCheckpoint(turnId, { files: cp.files });
+			return;
+		}
 		const nextFiles: TurnFileMutationRecord[] = [
 			...cp.files,
 			{
 				relPath,
 				firstPreimage: preMeta,
+				operationBefore: preMeta,
 				postimage: preMeta,
 				mutationCount: 0,
 			},
@@ -439,6 +442,7 @@ export class TurnCheckpointManager {
 		workingDir: string,
 		rawRelPath: string,
 		postCaptured?: PatchPostimageSnapshot,
+		origin?: ControlledMutation["origin"],
 	): void {
 		const relPath = normalizeRelativeScope(rawRelPath);
 		const cp = this.store.getTurnCheckpointByTurnId(threadId, turnId);
@@ -458,12 +462,18 @@ export class TurnCheckpointManager {
 		for (const item of cp.files) {
 			if (canonicalComparePath(item.relPath) === cmpRel) {
 				found = true;
+				const before = item.operationBefore;
+				const mutations = item.mutations ?? [];
+				if (origin && before && before.sha256 !== postMeta.sha256) {
+					mutations.push({ origin, beforeHash: before.sha256, afterHash: postMeta.sha256 });
+				}
 				const mutated = !sameFileSnapshotMeta(item.postimage, postMeta);
 				const nextCount = mutated ? item.mutationCount + 1 : item.mutationCount;
 				if (nextCount > 0 || !sameFileSnapshotMeta(item.firstPreimage, postMeta)) {
 					nextFiles.push({
 						relPath: item.relPath,
 						firstPreimage: item.firstPreimage,
+						mutations,
 						postimage: postMeta,
 						mutationCount: Math.max(
 							nextCount,

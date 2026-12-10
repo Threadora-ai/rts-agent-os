@@ -27,6 +27,8 @@ export type WorkerRole = "scout" | "architect" | "builder" | "repair" | "tester"
 export type WorkerAdapterType = "pi-model" | "mcp-specialist" | "external-cli";
 
 export interface CampaignSpec {
+	includeOptimizations?: boolean;
+	enableForbiddenIp?: boolean;
 	v: 1;
 	id: string;
 	goal: string;
@@ -67,6 +69,7 @@ export type CampaignSourceMeta =
 	  };
 
 export interface CampaignUsageSummary {
+	pricingUnknownTokens?: number;
 	steps: number;
 	inputTokens: number;
 	cacheReadTokens: number;
@@ -169,6 +172,9 @@ export interface TurnFollowUpSuggestion {
 }
 
 export interface TurnDeliverySummary {
+	baselineId?: string;
+	revision?: number;
+	turnArtifacts?: TurnDeliveryFileRecord[];
 	suggestions?: TurnFollowUpSuggestion[];
 	turnId: string;
 	outcome: TurnDeliveryOutcome;
@@ -207,6 +213,7 @@ export interface CampaignTurnRecord {
 }
 
 export interface CampaignUsageSampleInput {
+	pricingUnknownTokens?: number;
 	campaignId: string;
 	sectorId?: string;
 	turnId?: string;
@@ -633,7 +640,21 @@ export interface VerificationFinding {
 	evidenceLegacyUnknown?: boolean;
 }
 
+export type {
+	RuntimeBrowserProbe,
+	RuntimeBrowserProbeInput,
+	RuntimeBrowserProbeResult,
+} from "../verification/runtime-browser-probe.ts";
+
 export interface RedBlueCheckRun {
+	runtimeEvidence?: {
+		artifactHash: string;
+		entryPath: string;
+		probeVersion: string;
+		reused: boolean;
+		evidenceRefs: RedBlueEvidenceRef[];
+	};
+	staging?: { mode: "full" | "scoped"; copiedFiles: number; copiedBytes: number; inventoryFiles: number };
 	checkRunId: string;
 	conversationId: string;
 	reviewRunId: string;
@@ -669,6 +690,7 @@ export interface RedBlueStreamDeltaPayload {
 }
 
 export interface WorkerAssignment {
+	runtimeScreenshots?: { path: string; sha256: string }[];
 	campaignId: string;
 	runId: string;
 	attemptId: string;
@@ -740,6 +762,13 @@ export type ThreadRedBlueStatus =
 
 export interface ThreadRedBlueState {
 	autoConvergeRound?: number;
+	autoConvergeBudget?: {
+		reviewChainId?: string;
+		revision?: number;
+		roundsSpent: number;
+		maxRounds: number;
+		cancelled?: boolean;
+	};
 	autoConvergeMaxRounds?: number;
 	criticProviderId?: string;
 	criticModelId?: string;
@@ -901,6 +930,8 @@ export interface WorkspaceMountRecord {
 }
 
 export interface UsageBucket {
+	costStatus?: "priced" | "partial" | "unknown";
+	pricingUnknownTokens?: number;
 	inputTokens: number;
 	cacheReadTokens: number;
 	cacheWriteTokens: number;
@@ -910,6 +941,8 @@ export interface UsageBucket {
 }
 
 export interface ThreadUsageSummary {
+	costStatus?: "priced" | "partial" | "unknown";
+	pricingUnknownTokens?: number;
 	usageBreakdown?: Record<"main" | "subagents" | "redCritic" | "visionBridge", UsageBucket>;
 	turns: number;
 	userTurns?: number;
@@ -1065,6 +1098,8 @@ export interface BootReconciliationReport {
 }
 
 export interface ThreadDiffFile {
+	beforeHash?: string;
+	afterHash?: string;
 	path: string;
 	status: "added" | "modified" | "deleted";
 	additions: number;
@@ -1081,6 +1116,7 @@ export interface RedCriticOverrides {
 }
 
 export interface ThreadRedBlueStartInput extends RedCriticOverrides {
+	enableForbiddenIp?: boolean;
 	trigger?: "auto" | "manual" | "recheck";
 	turnId?: string;
 	changedPaths?: readonly string[];
@@ -1104,6 +1140,7 @@ export interface RuntimeModelSettings {
 }
 
 export interface ThreadRecord extends RedCriticOverrides {
+	baselineId?: string;
 	criticProviderId?: string;
 	criticModelId?: string;
 	threadId: string;
@@ -1146,6 +1183,8 @@ export interface ThreadRecord extends RedCriticOverrides {
 }
 
 export interface ThreadTurnInput {
+	autoConverge?: boolean;
+	reviewChainId?: string;
 	text: string;
 	clientTurnId?: string;
 	expectedVersion?: number;
@@ -1351,7 +1390,15 @@ export interface TurnFileSnapshotMeta {
 	ino?: string;
 }
 
+export interface ControlledMutation {
+	origin: "write" | "edit" | "patch_files" | "sector_merge" | "shell_isolated";
+	beforeHash?: string;
+	afterHash?: string;
+}
+
 export interface TurnFileMutationRecord {
+	operationBefore?: TurnFileSnapshotMeta;
+	mutations?: ControlledMutation[];
 	relPath: string;
 	firstPreimage: TurnFileSnapshotMeta;
 	postimage: TurnFileSnapshotMeta;
@@ -1442,6 +1489,9 @@ export interface RewindRecoveryReport {
 }
 
 export interface ThreadSnapshot {
+	baselineId?: string;
+	sessionArtifacts?: TurnDeliveryFileRecord[];
+	observedDiff?: ThreadDiffFile[];
 	v: 1;
 	thread: ThreadRecord;
 	workspace: WorkspaceMountRecord;

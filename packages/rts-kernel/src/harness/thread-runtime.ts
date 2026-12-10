@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -106,7 +106,7 @@ import {
 	resolveModelInputCapabilities,
 } from "../providers/presets.ts";
 import { prepareExclusiveLowIntegrityDir, type SandboxPolicy } from "../sandbox/sandbox-runner.ts";
-import { createSandboxedShellCustomTools } from "../sandbox/shell-tools.ts";
+import { createSandboxedShellCustomTools, literalShellWrite } from "../sandbox/shell-tools.ts";
 import { acquirePatchWriterLock, StaleOwnerError } from "../state/owner-lock.ts";
 import type { SqliteStore } from "../state/sqlite-store.ts";
 import {
@@ -127,15 +127,17 @@ import {
 	TurnRewindError,
 } from "../threads/turn-checkpoints.ts";
 import {
+	hasPassingTestCases,
 	RedBlueArena,
 	type RedBlueVerifyCallbacks,
 	reconcileFindingsClearance,
 } from "../verification/red-blue-arena.ts";
+import { type RuntimeBrowserProbe, screenshotImages } from "../verification/runtime-browser-probe.ts";
 import { ExternalCliWorkerAdapter } from "../workers/mcp-cli-adapters.ts";
 import type { WorkerAssignment, WorkerRunner, WorkerRunResult } from "../workers/pi-worker.ts";
 import { applyCampaignChangesToMount } from "../workspace/campaign-baseline.ts";
 import type { MineLeaseStore } from "../workspace/mine-leases.ts";
-import { resolveCandidateToRelativeScope } from "../workspace/path-guard.ts";
+import { isPathWithinRoots, resolveCandidateToRelativeScope } from "../workspace/path-guard.ts";
 import type { WorkspacePublisher } from "../workspace/publisher.ts";
 import {
 	applyThreadChanges,
@@ -146,6 +148,7 @@ import {
 	listWorkspaceFiles,
 	prepareThreadWorkspace,
 	readWorkspaceFile,
+	restoreThreadApply,
 } from "../workspace/workspace-mounts.ts";
 import { doesActionContextMatchThread, parseCommandForApproval } from "./approval-rules.ts";
 import {
@@ -164,6 +167,7 @@ import {
 	createTransactionalPatchFilesTool,
 } from "./session-harness.ts";
 import { analyzeImagesWithVisionBridge, createAnalyzeImageTool, resolveVisionBridgeTarget } from "./vision-bridge.ts";
+import { createWorkspaceInspectionTools } from "./workspace-diagnostics.ts";
 
 export class ThreadNotFoundError extends Error {
 	constructor(message: string) {
@@ -187,6 +191,7 @@ export class ThreadCompactionError extends Error {
 }
 
 export interface ThreadRuntimeDependencies extends Partial<RuntimeModelSettings> {
+	runtimeBrowserProbe?: RuntimeBrowserProbe;
 	dataRoot: string;
 	store: SqliteStore;
 	keyStore: RuntimeKeyStore;
@@ -221,7 +226,7 @@ export interface CreateThreadInput extends RedCriticOverrides {
 	sessionType?: SessionType;
 	strategy?: ExecutionStrategy;
 	permissionLevel?: PermissionLevel;
-	sandboxMode?: WorkspaceSandboxMode;
+	sandboxMode?: WorkspaceSandboxMode | "auto";
 	mainProviderId?: string;
 	mainModelId?: string;
 	subProviderId?: string;
@@ -320,7 +325,19 @@ interface PendingReleaseRecord {
 	resolveSettled: () => void;
 }
 
+function pricingCoverage(
+	totalTokens: number,
+	pricingUnknownTokens: number,
+): Pick<UsageBucket, "costStatus" | "pricingUnknownTokens"> {
+	return {
+		pricingUnknownTokens,
+		costStatus: !pricingUnknownTokens ? "priced" : pricingUnknownTokens === totalTokens ? "unknown" : "partial",
+	};
+}
+
 const EMPTY_USAGE: ThreadUsageSummary = {
+	costStatus: "priced",
+	pricingUnknownTokens: 0,
 	turns: 0,
 	userTurns: 0,
 	assistantSteps: 0,
@@ -465,106 +482,56 @@ function buildThreadShellPolicy(
 }
 
 const CHECK_COMMAND_RE =
-	/(?:\b(?:test|vitest|jest|pytest|mocha|tsc|biome|eslint|lint|check|build)\b|cargo\s+test|go\s+test|node\s+--(?:check|test))/i;
-
-function computeDiffFileFingerprint(diffFile: ThreadDiffFile): string {
-	return `${diffFile.status}:${createHash("sha256")
-		.update(`${diffFile.patch}\0${diffFile.modifiedContent ?? ""}`)
-		.digest("hex")}`;
-}
+	/^(?:(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test|check|lint|build)\b|(?:npx\s+)?(?:vitest|jest|pytest|mocha|tsc|biome|eslint)\b|(?:cargo|go)\s+test\b|node\s+--(?:check|test)\b)/i;
 
 function extractTurnDeliveryChecks(toolCalls: readonly ThreadToolCallRecord[]): TurnDeliveryCheckRecord[] {
 	const checks: TurnDeliveryCheckRecord[] = [];
 	for (const tc of toolCalls) {
+		if (tc.toolName === "run_diagnostics") {
+			try {
+				const result = JSON.parse(tc.outputText ?? "");
+				if (typeof result.command === "string" && typeof result.passed === "boolean")
+					checks.push({
+						name: "run_diagnostics",
+						command: result.command,
+						status: result.passed && result.exitCode === 0 && !tc.isError ? "passed" : "failed",
+					});
+			} catch {
+				/* An interrupted tool has no diagnostic receipt. */
+			}
+			continue;
+		}
 		if (tc.toolName !== "powershell" && tc.toolName !== "bash") continue;
 		const command = typeof tc.args?.command === "string" ? tc.args.command.trim() : "";
-		if (!command || !CHECK_COMMAND_RE.test(command)) continue;
-		const singleLineCmd = command.replace(/\s+/g, " ");
+		let check = command;
+		try {
+			const isolatedCheck = literalShellWrite(command)?.check;
+			if (isolatedCheck) check = "node --check " + isolatedCheck;
+		} catch {
+			// Rejected shell paths never establish successful delivery checks.
+			continue;
+		}
+		if (!CHECK_COMMAND_RE.test(check) || /[;&|\r\n]/.test(check)) continue;
+		const failed = tc.isError || tc.status !== "completed";
+		if (
+			!failed &&
+			/\b(?:test|vitest|jest|pytest|mocha)\b/i.test(command) &&
+			!hasPassingTestCases(tc.outputText ?? "")
+		)
+			continue;
+		const singleLineCmd = check.replace(/\s+/g, " ");
 		const firstOutLine = tc.outputText
 			?.split(/\r?\n/)
 			.map((l) => l.trim())
 			.find(Boolean);
 		checks.push({
 			name: singleLineCmd.length > 64 ? `${singleLineCmd.slice(0, 61)}...` : singleLineCmd,
-			status: tc.isError || tc.status === "error" || tc.status === "denied" ? "failed" : "passed",
+			status: failed ? "failed" : "passed",
 			command: singleLineCmd,
 			...(firstOutLine ? { summary: firstOutLine.slice(0, 160) } : {}),
 		});
 	}
 	return checks;
-}
-
-function collectTurnChangedFiles(params: {
-	mount: WorkspaceMountRecord;
-	workingDir: string;
-	sandboxMode: WorkspaceSandboxMode;
-	beforeDiffMap: ReadonlyMap<string, string>;
-	afterDiff: readonly ThreadDiffFile[];
-	checkpointChangedPaths?: readonly string[];
-	toolCalls: readonly ThreadToolCallRecord[];
-}): TurnDeliveryFileRecord[] {
-	const { mount, workingDir, sandboxMode, beforeDiffMap, afterDiff, checkpointChangedPaths, toolCalls } = params;
-	if (mount.kind === "unbound") return [];
-	const location: TurnDeliveryFileRecord["location"] = sandboxMode === "worktree" ? "isolated" : "workspace";
-	const byPath = new Map<string, TurnDeliveryFileRecord>();
-
-	const recordCandidate = (rawPath: string, actionHint?: TurnDeliveryFileRecord["action"]): void => {
-		let relPath: string;
-		try {
-			relPath = resolveCandidateToRelativeScope(workingDir, rawPath);
-		} catch {
-			return;
-		}
-		if (!relPath || relPath === ".") return;
-		if (byPath.has(relPath)) return;
-		let action: TurnDeliveryFileRecord["action"] | undefined = actionHint;
-		if (!action) {
-			try {
-				const full = join(workingDir, relPath);
-				action = existsSync(full) && statSync(full).isFile() ? "modified" : "deleted";
-			} catch {
-				action = "modified";
-			}
-		}
-		byPath.set(relPath, { path: relPath, action, location });
-	};
-
-	for (const diffItem of afterDiff) {
-		const prevFingerprint = beforeDiffMap.get(diffItem.path);
-		const currFingerprint = computeDiffFileFingerprint(diffItem);
-		if (prevFingerprint !== currFingerprint) {
-			byPath.set(diffItem.path, {
-				path: diffItem.path,
-				action: diffItem.status,
-				location,
-			});
-		}
-	}
-
-	if (checkpointChangedPaths) {
-		for (const cpPath of checkpointChangedPaths) {
-			recordCandidate(cpPath);
-		}
-	}
-
-	for (const tc of toolCalls) {
-		if (tc.status !== "completed" || tc.isError) continue;
-		if ((tc.toolName === "write" || tc.toolName === "edit") && typeof tc.args?.path === "string") {
-			recordCandidate(tc.args.path);
-		} else if (tc.toolName === "patch_files" && Array.isArray(tc.args?.operations)) {
-			for (const op of tc.args.operations) {
-				if (!op || typeof op !== "object") continue;
-				const recOp = op as { kind?: unknown; path?: unknown };
-				if (typeof recOp.path === "string") {
-					const hint: TurnDeliveryFileRecord["action"] | undefined =
-						recOp.kind === "create" ? "added" : recOp.kind === "delete" ? "deleted" : "modified";
-					recordCandidate(recOp.path, hint);
-				}
-			}
-		}
-	}
-
-	return [...byPath.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
 function buildTurnFollowUpSuggestions(
@@ -774,7 +741,7 @@ export class ThreadRuntime {
 		this.maxConcurrentSubagents = Math.min(6, Math.max(1, Math.round(deps.maxConcurrentSubagents ?? 3)));
 		this.interactionStyle = normalizeInteractionStyle(deps.interactionStyle);
 		this.modelSettings = {
-			redBlueAutoConverge: deps.redBlueAutoConverge ?? false,
+			redBlueAutoConverge: deps.redBlueAutoConverge ?? deps.store.getAutoConvergeSetting(),
 			redBlueFocusAreas: [...(deps.redBlueFocusAreas ?? DEFAULT_RED_FOCUS_AREAS)],
 			defaultRedProviderId: deps.defaultRedProviderId ?? null,
 			defaultRedModelId: deps.defaultRedModelId ?? null,
@@ -807,6 +774,14 @@ export class ThreadRuntime {
 		mkdirSync(this.attachmentsDir, { recursive: true });
 		mkdirSync(this.checkpointsDir, { recursive: true });
 		mkdirSync(this.verifyRoot, { recursive: true });
+		if (deps.store.listThreadApplyJournals().length) {
+			const lock = acquirePatchWriterLock(this.locksDir);
+			try {
+				this.recoverThreadApplies();
+			} finally {
+				lock.release();
+			}
+		}
 		this.attachments = new ThreadAttachmentStore(this.attachmentsDir, deps.store);
 		this.eventLog = new ThreadEventLog({
 			store: deps.store,
@@ -832,6 +807,7 @@ export class ThreadRuntime {
 			deps.barracks ?? new BarracksRegistry(createDefaultSquadPreset("deepseek", "deepseek-chat"), deps.store);
 		this.redBlueGovernor = deps.governor ?? new EconomyPowerGovernor(deps.store, () => {});
 		this.redBlueArena = new RedBlueArena({
+			runtimeBrowserProbe: deps.runtimeBrowserProbe,
 			store: deps.store,
 			publisher: deps.publisher,
 			barracks: this.redBlueBarracks,
@@ -951,7 +927,7 @@ export class ThreadRuntime {
 					if (extracted.text.trim()) {
 						assistantText = extracted.text;
 					}
-					const stats = extractAssistantCacheStats(msg, prevPromptTokens);
+					const stats = extractAssistantCacheStats(msg, prevPromptTokens, resolvedRuntime.model);
 					prevPromptTokens = stats.inputTokens + stats.cacheReadTokens + stats.cacheWriteTokens;
 					assignment.onUsage?.(stats);
 					totalTokens += stats.totalTokens;
@@ -961,7 +937,29 @@ export class ThreadRuntime {
 		});
 
 		try {
-			await session.prompt(assignment.overridePrompt ?? assignment.goal);
+			let prompt = assignment.overridePrompt ?? assignment.goal;
+			const images = screenshotImages(assignment.runtimeScreenshots ?? []);
+			const bridge =
+				images.length && !resolvedRuntime.model.input.includes("image")
+					? resolveVisionBridgeTarget(this.modelSettings, this.deps.keyStore)
+					: undefined;
+			if (bridge) {
+				const observation = await analyzeImagesWithVisionBridge(
+					this.deps.keyStore,
+					bridge,
+					images,
+					assignment.goal,
+					this.agentDir,
+					signal,
+					(usage) => this.recordSecondaryUsage(assignment.campaignId, "visionBridge", usage),
+				);
+				prompt += "\n\n[Runtime screenshot observations]\n" + observation;
+			}
+			signal.throwIfAborted();
+			await session.prompt(
+				prompt,
+				resolvedRuntime.model.input.includes("image") && images.length ? { images } : undefined,
+			);
 			if (signal.aborted) {
 				return { status: "cancelled", assistantText, totalTokens, totalCostUsd };
 			}
@@ -1027,6 +1025,8 @@ export class ThreadRuntime {
 		}
 		const thread = this.deps.store.getThread(threadId);
 		if (thread && thread.sandboxMode === "direct") {
+			if (this.deps.store.listThreadApplyJournals(thread.workspaceId).length)
+				return "Unresolved thread apply journal on destination";
 			const mountConflict = this.getPendingMountConflictForThread(thread);
 			if (mountConflict) {
 				return `Pending campaign mount conflict (${mountConflict.opId}) blocks workspace writes (${mountConflict.conflictPaths.join(", ")})`;
@@ -1220,7 +1220,7 @@ export class ThreadRuntime {
 				thinkingLevelMap,
 				reasoning,
 				input: cap.input,
-				cost: customDef.cost ?? { input: 0.3, output: 1.2, cacheRead: 0, cacheWrite: 0 },
+				cost: customDef.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow,
 				maxTokens: customDef.maxTokens ?? 16_384,
 			} as Model<Api>;
@@ -1378,6 +1378,7 @@ export class ThreadRuntime {
 	}
 
 	updateModelSettings(patch: Partial<RuntimeModelSettings>): void {
+		if (patch.redBlueAutoConverge !== undefined) this.deps.store.setAutoConvergeSetting(patch.redBlueAutoConverge);
 		const previous = this.modelSettings.includeUserLocalEcosystem;
 		Object.assign(this.modelSettings, patch);
 		if (previous !== this.modelSettings.includeUserLocalEcosystem) {
@@ -1529,7 +1530,12 @@ export class ThreadRuntime {
 			workspaceId = unboundMount.workspaceId;
 			sandboxMode = "direct";
 			permissionLevel = "none";
-			prepared = { workingDir: unboundMount.rootPath };
+			prepared = prepareThreadWorkspace({
+				mount: unboundMount,
+				threadId,
+				sandboxMode,
+				worktreesRoot: this.worktreesRoot,
+			});
 			defaultTitle = "新对话";
 		} else {
 			const mount = this.deps.store.getWorkspace(requestedWsId);
@@ -1539,7 +1545,7 @@ export class ThreadRuntime {
 			const freshMount = this.refreshWorkspaceStatus(mount.workspaceId);
 			workspaceId = freshMount.workspaceId;
 			// New project sessions default to direct in-place editing (backed by checkpoints + 1-click rollback); explicit "worktree" remains isolated.
-			sandboxMode = input.sandboxMode ?? "direct";
+			sandboxMode = input.sandboxMode === "worktree" ? "worktree" : "direct";
 			permissionLevel = input.permissionLevel ?? "read-write";
 			prepared = prepareThreadWorkspace({
 				mount: freshMount,
@@ -1573,7 +1579,12 @@ export class ThreadRuntime {
 			workingDir: prepared.workingDir,
 			...(prepared.worktreeBranch ? { worktreeBranch: prepared.worktreeBranch } : {}),
 			...(prepared.baseCommit ? { baseCommit: prepared.baseCommit } : {}),
-			...(prepared.baselineManifestJson ? { baselineManifestJson: prepared.baselineManifestJson } : {}),
+			...(prepared.baselineManifestJson
+				? {
+						baselineId: JSON.parse(prepared.baselineManifestJson).baselineId,
+						baselineManifestJson: prepared.baselineManifestJson,
+					}
+				: {}),
 			sessionFile: join(threadSessionDir, "session.jsonl"),
 			status: "idle",
 			version: 1,
@@ -1603,6 +1614,7 @@ export class ThreadRuntime {
 			};
 		});
 		if (!state) return undefined;
+		const diff = this.getThreadDiff(threadId);
 		const contextMeta = this.buildContextMeta(state.thread, this.getFreshCachedSession(state.thread));
 		return {
 			v: 1,
@@ -1610,14 +1622,10 @@ export class ThreadRuntime {
 			workspace: state.workspace,
 			lastSeq: state.lastSeq,
 			messages: state.messages,
-			diff: computeThreadDiff({
-				mount: state.workspace,
-				workingDir: state.thread.workingDir,
-				baseCommit: state.thread.baseCommit,
-				baselineManifestJson: state.thread.baselineManifestJson,
-				worktreesRoot: this.worktreesRoot,
-				threadId: state.thread.threadId,
-			}),
+			diff,
+			observedDiff: diff,
+			baselineId: state.thread.baselineId,
+			sessionArtifacts: this.deps.store.listArtifacts(state.thread),
 			approvals: state.approvals,
 			pendingQuestions: state.pendingQuestions,
 			checkpoints: state.checkpoints,
@@ -1637,24 +1645,14 @@ export class ThreadRuntime {
 		if (!thread) {
 			throw new ThreadNotFoundError(`Thread not found: ${threadId}`);
 		}
-		const workspace = this.deps.store.getWorkspace(thread.workspaceId);
+		const budget = this.deps.store.getReviewBudget(thread, Boolean(this.modelSettings.redBlueAutoConverge));
 		const active = this.activeRedBlueReviews.get(threadId);
 		const checkRuns = this.deps.store.listRedBlueCheckRuns(threadId);
 		const findings = this.deps.store.listThreadFindings(threadId);
 		const messages = this.deps.store.listRedBlueMessages(threadId);
-		const diff =
-			workspace && workspace.kind !== "unbound"
-				? computeThreadDiff({
-						mount: workspace,
-						workingDir: thread.workingDir,
-						baseCommit: thread.baseCommit,
-						baselineManifestJson: thread.baselineManifestJson,
-						worktreesRoot: this.worktreesRoot,
-						threadId,
-					})
-				: [];
 		const currentRevision = thread.revision ?? 0;
-		const hasReviewableChanges = currentRevision > 0 || diff.length > 0 || findings.length > 0;
+		const hasReviewableChanges =
+			currentRevision > 0 || findings.length > 0 || this.deps.store.listArtifacts(thread).length > 0;
 		const openBlocking = findings.filter((f) => f.status === "open" && (f.severity === "P0" || f.severity === "P1"));
 		const hasAccepted = findings.some((f) => f.clearanceStatus === "accepted_exception");
 		const critic = this.resolveRedModel(thread);
@@ -1673,7 +1671,9 @@ export class ThreadRuntime {
 							: "passed";
 		return {
 			conversationId: threadId,
-			autoConvergeMaxRounds: this.modelSettings.redBlueAutoConverge ? 2 : 0,
+			autoConvergeBudget: budget,
+			autoConvergeRound: budget.roundsSpent,
+			autoConvergeMaxRounds: budget.maxRounds,
 			criticProviderId: thread.criticProviderId ?? critic.providerId,
 			criticModelId: thread.criticModelId ?? critic.modelId,
 			enabled: Boolean(thread.redBlueEnabled),
@@ -1744,6 +1744,8 @@ export class ThreadRuntime {
 		}
 
 		const currentState = this.buildRedBlueState(threadId);
+		if (opts?.trigger === "auto" && currentState.autoConvergeBudget?.cancelled)
+			return { started: false, redBlue: currentState };
 		if (!currentState.hasReviewableChanges && !(opts?.changedPaths && opts.changedPaths.length > 0)) {
 			const updated = this.deps.store.updateThreadRedBlueMeta(threadId, {
 				redBlueEnabled: true,
@@ -1788,6 +1790,7 @@ export class ThreadRuntime {
 		}
 
 		const initialState = this.buildRedBlueState(threadId);
+		if (opts?.trigger === "auto" && initialState.autoConvergeBudget?.cancelled) return initialState;
 		if (!initialState.hasReviewableChanges && !(opts?.changedPaths && opts.changedPaths.length > 0)) {
 			this.deps.store.updateThreadRedBlueMeta(threadId, {
 				redBlueEnabled: true,
@@ -1801,6 +1804,7 @@ export class ThreadRuntime {
 		const critic = this.resolveRedModel(thread, opts);
 		const criticThinkingLevel =
 			opts?.redThinkingLevel ?? thread.redThinkingLevel ?? this.modelSettings.defaultRedThinkingLevel ?? "off";
+		this.deps.store.beginReviewChain(thread, (opts?.trigger ?? "manual") === "manual");
 		const nextRound = (thread.redBlueRound ?? 0) + 1;
 		const revision = Math.max(1, thread.revision ?? 0);
 		const reviewRunId = `rb_${revision}_${nextRound}_${randomUUID().slice(0, 8)}`;
@@ -1843,10 +1847,10 @@ export class ThreadRuntime {
 				this.emit(threadId, "thread.redblue.message", { message });
 			}
 			const priorOpen = this.deps.store.listOpenThreadFindings(threadId);
-			const scopedPaths =
-				opts?.changedPaths && opts.changedPaths.length > 0
-					? [...new Set([...opts.changedPaths, ...priorOpen.map((f) => f.filePath)])]
-					: undefined;
+			const owned = this.deps.store.listArtifacts(thread).map((file) => file.path);
+			// Manual workspace inspection also serves imported revisions without recorded authors.
+			const selected = opts?.changedPaths ?? (owned.length || opts?.trigger === "auto" ? owned : undefined);
+			const scopedPaths = selected && [...new Set([...selected, ...priorOpen.map((finding) => finding.filePath)])];
 
 			const callbacks: RedBlueVerifyCallbacks = {
 				onCriticUsage: (delta) => this.recordSecondaryUsage(threadId, "redCritic", delta),
@@ -1869,7 +1873,8 @@ export class ThreadRuntime {
 				reviewRunId,
 				customAuditPrompt,
 				auditFocusAreas: opts?.auditFocusAreas ?? this.modelSettings.redBlueFocusAreas,
-				includeOptimizations: opts?.includeOptimizations ?? true,
+				includeOptimizations: opts?.includeOptimizations === true,
+				enableForbiddenIp: opts?.enableForbiddenIp,
 				conversationId: threadId,
 				workspaceDir: thread.workingDir,
 				verifyRoot: this.verifyRoot,
@@ -1945,6 +1950,9 @@ export class ThreadRuntime {
 				(c) => c.status === "error" || c.status === "timed_out" || c.status === "parse_error",
 			);
 			const hasAccepted = allFindings.some((f) => f.clearanceStatus === "accepted_exception");
+			const runtimeUnavailable = verifyRes.checkRuns?.some(
+				(run) => run.runtimeEvidence && run.status === "not_applicable",
+			);
 			const finalRedBlueStatus: ThreadRedBlueStatus =
 				controller.signal.aborted || verifyRes.cancelled
 					? "cancelled"
@@ -1952,7 +1960,7 @@ export class ThreadRuntime {
 						? "issues_found"
 						: hasCheckFailure
 							? "error"
-							: hasAccepted
+							: hasAccepted || runtimeUnavailable
 								? "accepted_with_warnings"
 								: "passed";
 
@@ -2006,6 +2014,7 @@ export class ThreadRuntime {
 	async cancelThreadRedBlueReview(threadId: string): Promise<ThreadRedBlueState> {
 		const thread = this.deps.store.getThread(threadId);
 		if (!thread) throw new ThreadNotFoundError(`Thread not found: ${threadId}`);
+		this.deps.store.cancelReviewChain(thread);
 		const active = this.activeRedBlueReviews.get(threadId);
 		if (active) {
 			active.controller.abort();
@@ -2779,6 +2788,7 @@ export class ThreadRuntime {
 						liveCp.workingDir,
 						post.relPath,
 						post,
+						"patch_files",
 					);
 				}
 			},
@@ -2813,10 +2823,17 @@ export class ThreadRuntime {
 					this.checkpoints.recordPreimageBeforeWrite(threadId, liveCp.turnId, liveCp.workingDir, relPath);
 				}
 			},
-			onAfterWrite: (relPath) => {
+			onAfterWrite: (relPath, toolName, succeeded) => {
 				const liveCp = this.liveSessions.get(threadId)?.activeTurnCheckpoint;
 				if (liveCp) {
-					this.checkpoints.recordPostimageAfterWrite(threadId, liveCp.turnId, liveCp.workingDir, relPath);
+					this.checkpoints.recordPostimageAfterWrite(
+						threadId,
+						liveCp.turnId,
+						liveCp.workingDir,
+						relPath,
+						undefined,
+						succeeded ? toolName : undefined,
+					);
 				}
 			},
 		});
@@ -3010,6 +3027,8 @@ export class ThreadRuntime {
 									activeCp.turnId,
 									latestThread.workingDir,
 									relPath,
+									undefined,
+									"sector_merge",
 								);
 							}
 						}
@@ -3057,6 +3076,18 @@ export class ThreadRuntime {
 			objective: Type.String({
 				description: "Crisp concrete objective and exact file paths or acceptance criteria for this subagent",
 			}),
+			readRoots: Type.Optional(Type.Array(Type.String(), { maxItems: 8 })),
+			maxSteps: Type.Optional(Type.Integer({ minimum: 1, maximum: 24 })),
+			evidence: Type.Optional(
+				Type.Array(
+					Type.Object({
+						path: Type.String(),
+						line: Type.Integer({ minimum: 1 }),
+						quote: Type.String({ maxLength: 400 }),
+					}),
+					{ maxItems: 8 },
+				),
+			),
 			readOnly: Type.Optional(
 				Type.Boolean({ description: "If true, restrict subagent to read-only inspection tools" }),
 			),
@@ -3123,6 +3154,18 @@ export class ThreadRuntime {
 						permissionLevel: childPerm,
 						isSubagent: true,
 					});
+					const roots = (params.readRoots?.length ? params.readRoots : ["."]).map((path) =>
+						resolveCandidateToRelativeScope(liveThread.workingDir, path),
+					);
+					const evidence = (params.evidence ?? []).map((item) => {
+						const path = resolveCandidateToRelativeScope(liveThread.workingDir, item.path);
+						if (!isPathWithinRoots(path, roots)) throw new Error("Evidence outside investigation scope");
+						const line = readWorkspaceFile(liveThread.workingDir, path).content.split(/\r?\n/)[item.line - 1];
+						if (!item.quote.trim() || !line?.includes(item.quote))
+							throw new Error("Parent evidence no longer matches " + path);
+						return { ...item, path };
+					});
+					let steps = 0;
 					const childTools = getPermissionTools(childPerm, false);
 					const childCustomTools = createSandboxedShellCustomTools(liveThread.workingDir, childTools, (cwd) =>
 						buildThreadShellPolicy({ permissionLevel: childPerm, sandboxMode: liveThread.sandboxMode }, cwd),
@@ -3144,6 +3187,22 @@ export class ThreadRuntime {
 								permissionLevel: childPerm,
 								systemPrompt: staticChildPrompt,
 							}),
+							(pi) => {
+								pi.on("tool_call", (event) => {
+									if (++steps > (params.maxSteps ?? 16)) {
+										void session.abort();
+										return { block: true, reason: "Investigation step limit" };
+									}
+									const input = event.input as { path?: string };
+									if (
+										!isPathWithinRoots(
+											resolveCandidateToRelativeScope(liveThread.workingDir, input.path ?? "."),
+											roots,
+										)
+									)
+										return { block: true, reason: "Outside investigation scope" };
+								});
+							},
 						],
 					});
 					await resourceLoader.reload();
@@ -3186,7 +3245,7 @@ export class ThreadRuntime {
 								if (msg.stopReason === "error" && msg.errorMessage) {
 									childPromptError = msg.errorMessage;
 								}
-								const s = extractAssistantCacheStats(msg, prevChildPromptTokens);
+								const s = extractAssistantCacheStats(msg, prevChildPromptTokens, model);
 								prevChildPromptTokens = s.inputTokens + s.cacheReadTokens + s.cacheWriteTokens;
 								this.recordSecondaryUsage(threadId, "subagents", s);
 								childUsageTotals.inputTokens += s.inputTokens;
@@ -3199,7 +3258,7 @@ export class ThreadRuntime {
 					});
 
 					try {
-						const childUserPrompt = `Specialist Role: ${params.role}\nWorking Directory: ${liveThread.workingDir}\n\nTask Objective:\n${params.objective}`;
+						const childUserPrompt = `Specialist Role: ${params.role}\nWorking Directory: ${liveThread.workingDir}\n\nTask Objective:\n${params.objective}\nRead roots: ${roots.join(", ")}\nVerified parent evidence: ${JSON.stringify(evidence)}`;
 						await session.prompt(childUserPrompt);
 						const finalText = session.getLastAssistantText() ?? (childPromptError || "Subagent completed.");
 
@@ -3313,13 +3372,18 @@ export class ThreadRuntime {
 				outputTokens: current.outputTokens,
 				totalTokens: current.totalTokens,
 				costUsd: current.totalCostUsd,
+				pricingUnknownTokens: current.pricingUnknownTokens,
 			},
 			subagents: empty,
 			redCritic: empty,
 			visionBridge: empty,
 		};
 		const previous = breakdown[bucket];
+		const unknown =
+			delta.pricingUnknownTokens ?? (delta.costUsd > 0 || delta.costStatus === "priced" ? 0 : delta.totalTokens);
+		const previousUnknown = previous.pricingUnknownTokens ?? (previous.costUsd > 0 ? 0 : previous.totalTokens);
 		const next: UsageBucket = {
+			...pricingCoverage(previous.totalTokens + delta.totalTokens, previousUnknown + unknown),
 			inputTokens: previous.inputTokens + delta.inputTokens,
 			cacheReadTokens: previous.cacheReadTokens + delta.cacheReadTokens,
 			cacheWriteTokens: previous.cacheWriteTokens + delta.cacheWriteTokens,
@@ -3349,6 +3413,10 @@ export class ThreadRuntime {
 			outputTokens,
 			totalTokens: current.totalTokens + delta.totalTokens,
 			usageBreakdown: { ...breakdown, [bucket]: next },
+			...pricingCoverage(
+				current.totalTokens + delta.totalTokens,
+				(current.pricingUnknownTokens ?? (current.totalCostUsd > 0 ? 0 : current.totalTokens)) + unknown,
+			),
 			cacheHitPct,
 			cacheMissedTokens: current.cacheMissedTokens + (delta.missedTokens ?? 0),
 			cacheMissedCostUsd: Number((current.cacheMissedCostUsd + (delta.missedCostUsd ?? 0)).toFixed(6)),
@@ -3428,6 +3496,7 @@ export class ThreadRuntime {
 						entry.type === "message" &&
 						entry.message.role === "user",
 				);
+				store.saveTurnMutationReceipts(thread, cp.turnId);
 				this.checkpoints.finalizeTurnInStore({
 					threadId: thread.threadId,
 					turnId: cp.turnId,
@@ -3509,12 +3578,42 @@ export class ThreadRuntime {
 			(name) => allowSubagentTool || (name !== "delegate_subagent" && name !== "run_parallel_sectors"),
 		);
 		if (canReadWorkspace) allowedTools.push("analyze_image");
+		allowedTools.sort();
 		const sessionToolAllowlist = [...allowedTools, ...(ecosystemBundle?.mcpToolAllowlistPatterns ?? [])];
-		const shellCustomTools = createSandboxedShellCustomTools(thread.workingDir, allowedTools, (cwd) =>
-			buildThreadShellPolicy(thread, cwd),
+		const shellCustomTools = createSandboxedShellCustomTools(
+			thread.workingDir,
+			allowedTools,
+			(cwd) => buildThreadShellPolicy(thread, cwd),
+			{
+				locksDir: this.locksDir,
+				stagingRoot: this.worktreesRoot,
+				prepare: this.prepareLowIntegrityDir,
+				before: (path) => {
+					const conflict = this.getBlockingWorkspaceWriteConflictMessage(thread.threadId);
+					if (conflict) throw new Error(conflict);
+					const cp = this.liveSessions.get(thread.threadId)?.activeTurnCheckpoint;
+					if (cp) this.checkpoints.recordPreimageBeforeWrite(thread.threadId, cp.turnId, thread.workingDir, path);
+				},
+				committed: (path) => {
+					const cp = this.liveSessions.get(thread.threadId)?.activeTurnCheckpoint;
+					if (cp)
+						this.checkpoints.recordPostimageAfterWrite(
+							thread.threadId,
+							cp.turnId,
+							thread.workingDir,
+							path,
+							undefined,
+							"shell_isolated",
+						);
+				},
+			},
 		);
 		const mediatedWriteTools = this.createMediatedWriteCustomTools(thread.threadId, thread.workingDir, allowedTools);
-		const customTools: ToolDefinition[] = [...mediatedWriteTools, ...shellCustomTools];
+		const customTools: ToolDefinition[] = [
+			...mediatedWriteTools,
+			...shellCustomTools,
+			...createWorkspaceInspectionTools(thread.workingDir, allowedTools, this.getProtectedKernelDirs()),
+		];
 		if (canReadWorkspace)
 			customTools.push(
 				createAnalyzeImageTool(
@@ -3570,6 +3669,12 @@ export class ThreadRuntime {
 				createHarnessExtensionFactory({
 					workingDir: thread.workingDir,
 					mountRootPath: mount?.rootPath,
+					approvedSkillFiles: eco.manifest?.skills
+						.filter(
+							(skill) =>
+								skill.enabled && !skill.disableModelInvocation && skill.qualifiedName.startsWith("builtin:"),
+						)
+						.map((skill) => skill.sourcePath),
 					permissionLevel: thread.permissionLevel,
 					systemPrompt: staticSystemPrompt,
 					protectedDirs: this.getProtectedKernelDirs(),
@@ -3590,7 +3695,8 @@ export class ThreadRuntime {
 						}
 						return undefined;
 					},
-					onBeforeOpaqueTool: ({ reason }) => {
+					onBeforeOpaqueTool: ({ reason, command }) => {
+						if (command && literalShellWrite(command)) return;
 						const liveEntry = this.liveSessions.get(thread.threadId);
 						const activeCp = liveEntry?.activeTurnCheckpoint;
 						if (!activeCp) return;
@@ -4370,6 +4476,12 @@ export class ThreadRuntime {
 			const linkedFinding = replyToFindingId
 				? this.deps.store.getThreadFinding(threadId, replyToFindingId)
 				: undefined;
+			// The desktop's existing repair action shares its wire shape with manual finding replies.
+			const legacyRepair =
+				replyToFindingId &&
+				this.modelSettings.redBlueAutoConverge &&
+				/^(?:请先修复右侧红方指出的这条问题|请逐项修复\/优化以下 \d+ 条红方反馈)/.test(text);
+			const autoRepair = input.autoConverge === true || (input.autoConverge === undefined && legacyRepair);
 			const findingContextPrefix = linkedFinding
 				? (() => {
 						const lineTag =
@@ -4419,6 +4531,7 @@ export class ThreadRuntime {
 				);
 			}
 			if (existingLive?.activeTurnPromise) {
+				if (autoRepair) throw new ThreadBusyError("Automatic repair requires an idle thread");
 				const targetOwnerGen = existingLive.activeOwnerGeneration;
 				const targetHandle = this.activeLifecycleHandles.get(threadId);
 				if (targetOwnerGen === undefined || !targetHandle || targetHandle.ownerGeneration !== targetOwnerGen) {
@@ -4594,6 +4707,20 @@ export class ThreadRuntime {
 						: thread.title;
 
 				const { claimed, userMsg } = this.eventLog.commitAndPublish((append) => {
+					const budget =
+						autoRepair &&
+						this.deps.store.getReviewBudget(thread, Boolean(this.modelSettings.redBlueAutoConverge));
+					if (
+						budget &&
+						(!budget.maxRounds ||
+							!linkedFinding ||
+							linkedFinding.status !== "open" ||
+							linkedFinding.severity === "P2" ||
+							(input.reviewChainId !== undefined && input.reviewChainId !== budget.reviewChainId) ||
+							!this.deps.store.spendReviewRound(thread))
+					) {
+						throw new ThreadBusyError("本轮红蓝自动修复已停止或达到两轮上限");
+					}
 					const claimRes = this.deps.store.claimThreadOwnership(threadId, {
 						ownerId: this.runtimeOwnerId,
 						ownerPid: process.pid,
@@ -4625,14 +4752,7 @@ export class ThreadRuntime {
 				claimedGeneration = claimed.ownerGeneration;
 				handle.ownerGeneration = claimedGeneration;
 
-				const currentDiff = computeThreadDiff({
-					mount,
-					workingDir: updatedThread.workingDir,
-					baseCommit: updatedThread.baseCommit,
-					baselineManifestJson: updatedThread.baselineManifestJson,
-					worktreesRoot: this.worktreesRoot,
-					threadId: updatedThread.threadId,
-				});
+				const currentDiff = this.deps.store.listArtifacts(updatedThread);
 
 				if (handle.abortController.signal.aborted || this.shuttingDown) {
 					throw new ThreadBusyError("Turn aborted before launch");
@@ -4860,19 +4980,6 @@ export class ThreadRuntime {
 		const turnAssistantMessages: ThreadMessageRecord[] = [];
 		const turnToolCalls: ThreadToolCallRecord[] = [];
 		let lastNonEmptyAssistantText = "";
-		const beforeDiffMap = new Map<string, string>();
-		if (mount.kind !== "unbound") {
-			for (const item of computeThreadDiff({
-				mount,
-				workingDir: thread.workingDir,
-				baseCommit: thread.baseCommit,
-				baselineManifestJson: thread.baselineManifestJson,
-				worktreesRoot: this.worktreesRoot,
-				threadId,
-			})) {
-				beforeDiffMap.set(item.path, computeDiffFileFingerprint(item));
-			}
-		}
 
 		try {
 			const availableLevels = session.getAvailableThinkingLevels() as ThinkingLevel[];
@@ -5047,51 +5154,6 @@ export class ThreadRuntime {
 						stepStartMs = Date.now();
 						firstTokenMs = undefined;
 					}
-					if (
-						!evt.isError &&
-						mount.kind !== "unbound" &&
-						(evt.toolName === "write" ||
-							evt.toolName === "edit" ||
-							evt.toolName === "patch_files" ||
-							evt.toolName === "run_parallel_sectors" ||
-							evt.toolName === "powershell" ||
-							evt.toolName === "bash")
-					) {
-						const diff = computeThreadDiff({
-							mount,
-							workingDir: thread.workingDir,
-							baseCommit: thread.baseCommit,
-							baselineManifestJson: thread.baselineManifestJson,
-							worktreesRoot: this.worktreesRoot,
-							threadId,
-						});
-						this.emit(threadId, "thread.diff.changed", { diff });
-						try {
-							const changedPaths = new Set<string>(
-								diff.filter((d) => d.status !== "deleted").map((d) => d.path),
-							);
-							if (
-								(evt.toolName === "write" || evt.toolName === "edit") &&
-								rec &&
-								typeof rec.args?.path === "string"
-							) {
-								const rel = resolveCandidateToRelativeScope(thread.workingDir, rec.args.path);
-								if (rel && rel !== ".") changedPaths.add(rel);
-							}
-							for (const relPath of changedPaths) {
-								this.deps.store.registerProjectBuilding({
-									projectId: thread.workspaceId,
-									primaryPath: relPath,
-									sessionId: threadId,
-									sessionKind: "normal",
-									summary: thread.title.slice(0, 120),
-									status: "stable",
-								});
-							}
-						} catch {
-							// Non-fatal project building sync.
-						}
-					}
 				} else if (evt.type === "message_end") {
 					const msg = evt.message as AgentMessage;
 					if (msg.role === "user" || msg.role === "toolResult") persistLeaf();
@@ -5110,7 +5172,7 @@ export class ThreadRuntime {
 						if (extracted.text.trim() || streamingText.trim()) {
 							lastNonEmptyAssistantText = (extracted.text || streamingText).trim();
 						}
-						const stats = extractAssistantCacheStats(aMsg, prevPromptTokens);
+						const stats = extractAssistantCacheStats(aMsg, prevPromptTokens, session.model);
 						prevPromptTokens = stats.inputTokens + stats.cacheReadTokens + stats.cacheWriteTokens;
 
 						const endMs = Date.now();
@@ -5385,31 +5447,28 @@ export class ThreadRuntime {
 					const finished = this.deps.store.getThread(threadId);
 					if (!finished) return;
 					let latestThread = finished;
-					let afterDiff: ThreadDiffFile[] = [];
-					try {
-						afterDiff = computeThreadDiff({
-							mount,
-							workingDir: finished.workingDir,
-							baseCommit: finished.baseCommit,
-							baselineManifestJson: finished.baselineManifestJson,
-							worktreesRoot: this.worktreesRoot,
-							threadId,
+					this.deps.store.saveTurnMutationReceipts(finished, runId);
+					const changedFiles = this.deps.store.listArtifacts(finished, runId);
+					for (const file of changedFiles) {
+						if (file.action === "deleted") continue;
+						this.deps.store.registerProjectBuilding({
+							projectId: finished.workspaceId,
+							primaryPath: file.path,
+							sessionId: threadId,
+							sessionKind: "normal",
+							summary: finished.title.slice(0, 120),
+							status: "stable",
 						});
-						append(threadId, "thread.diff.changed", { diff: afterDiff });
-					} catch (err) {
-						this.lastFinalizationError = err instanceof Error ? err.message : String(err);
+					}
+					if (changedFiles.length) {
+						try {
+							append(threadId, "thread.diff.changed", { diff: this.getThreadDiff(threadId) });
+						} catch (error) {
+							this.lastFinalizationError = error instanceof Error ? error.message : String(error);
+						}
 					}
 					try {
 						const completedAt = new Date().toISOString();
-						const changedFiles = collectTurnChangedFiles({
-							mount,
-							workingDir: finished.workingDir,
-							sandboxMode: finished.sandboxMode,
-							beforeDiffMap,
-							afterDiff,
-							checkpointChangedPaths: finalizedCp?.changedPaths,
-							toolCalls: turnToolCalls,
-						});
 						const checks = extractTurnDeliveryChecks(turnToolCalls);
 						const deliveryOutcome: TurnDeliveryOutcome =
 							finalStatus === "interrupted" ? "cancelled" : finalStatus === "error" ? "failed" : "completed";
@@ -5438,13 +5497,17 @@ export class ThreadRuntime {
 									? ""
 									: lastNonEmptyAssistantText,
 							changedFiles,
-							totalPendingFilesCount: finished.sandboxMode === "worktree" ? afterDiff.length : 0,
+							totalPendingFilesCount:
+								finished.sandboxMode === "worktree" ? this.deps.store.listArtifacts(finished).length : 0,
 							checks,
 							toolCallsCount: turnToolCalls.length,
 							sawError,
 							...(turnPlan ? { plan: turnPlan } : {}),
 							completedAt,
 						});
+						delivery.turnArtifacts = changedFiles;
+						delivery.baselineId = finished.baselineId;
+						delivery.revision = (finished.revision ?? 0) + Number(changedFiles.length > 0);
 						if (turnPlan && finalStatus === "idle") {
 							this.deps.store.setThreadActivePlan(threadId, null);
 							append(threadId, "thread.plan.updated", { plan: null });
@@ -5948,11 +6011,23 @@ export class ThreadRuntime {
 		});
 	}
 
-	listThreadFiles(threadId: string): Array<{ path: string; size: number }> {
+	getThreadArtifacts(threadId: string, scope: "turn" | "session", turnId?: string) {
+		const thread = this.deps.store.getThread(threadId);
+		if (!thread) throw new ThreadNotFoundError("Thread not found: " + threadId);
+		if (scope === "turn" && !turnId) throw new Error("turnId required");
+		return {
+			threadId,
+			scope,
+			baselineId: thread.baselineId,
+			artifacts: this.deps.store.listArtifacts(thread, scope === "turn" ? turnId : undefined),
+		};
+	}
+
+	listThreadFiles(threadId: string, limit = 500): Array<{ path: string; size: number }> {
 		const thread = this.deps.store.getThread(threadId);
 		if (!thread) throw new Error(`Thread not found: ${threadId}`);
 		if (thread.workspaceId === UNBOUND_WORKSPACE_ID) return [];
-		return listWorkspaceFiles(thread.workingDir);
+		return listWorkspaceFiles(thread.workingDir, limit);
 	}
 
 	readThreadFile(threadId: string, rawPath: string): { path: string; size: number; content: string } {
@@ -5962,6 +6037,17 @@ export class ThreadRuntime {
 			throw new Error("当前对话尚未绑定项目目录，无法读取工作区文件");
 		}
 		return readWorkspaceFile(thread.workingDir, rawPath);
+	}
+
+	private recoverThreadApplies(workspaceId?: string): void {
+		for (const journal of this.deps.store.listThreadApplyJournals(workspaceId)) {
+			try {
+				restoreThreadApply(journal.mountRoot, journal.files);
+				this.deps.store.clearThreadApplyJournal(journal.threadId, journal.operationId);
+			} catch (error) {
+				this.lastFinalizationError = error instanceof Error ? error.message : String(error);
+			}
+		}
 	}
 
 	applyThreadDiff(
@@ -5978,9 +6064,12 @@ export class ThreadRuntime {
 		if (!mount || mount.kind === "unbound") {
 			throw new Error(`Workspace not found: ${thread.workspaceId}`);
 		}
-		const opId = typeof operationId === "string" && operationId.trim() ? operationId.trim() : undefined;
+		const opId = operationId?.trim() || randomUUID();
 		const lock = acquirePatchWriterLock(this.locksDir);
 		try {
+			this.recoverThreadApplies(thread.workspaceId);
+			if (this.deps.store.listThreadApplyJournals(thread.workspaceId).length)
+				throw new Error("Unresolved thread apply conflict on destination");
 			if (opId) {
 				const existingOp = this.deps.store.getThreadApplyOp(threadId, opId);
 				if (existingOp) {
@@ -6010,6 +6099,7 @@ export class ThreadRuntime {
 				);
 			}
 			const res = applyThreadChanges({
+				onPrepared: (files) => this.deps.store.saveThreadApplyJournal(thread, opId, mount.rootPath, files),
 				mount,
 				workingDir: thread.workingDir,
 				sandboxMode: thread.sandboxMode,
@@ -6019,9 +6109,10 @@ export class ThreadRuntime {
 				threadId,
 				selectedPaths,
 			});
-			if (opId) {
+			this.deps.store.runInTransaction(() => {
 				this.deps.store.recordThreadApplyOp(threadId, opId, res.appliedPaths);
-			}
+				this.deps.store.clearThreadApplyJournal(threadId, opId);
+			});
 			const remainingDiff = this.getThreadDiff(threadId);
 			this.emit(threadId, "thread.diff.changed", { diff: remainingDiff });
 			return { appliedPaths: res.appliedPaths, diff: remainingDiff };
@@ -6042,6 +6133,7 @@ export class ThreadRuntime {
 		const mount = this.deps.store.getWorkspace(thread.workspaceId);
 		if (!mount) throw new Error(`Workspace not found: ${thread.workspaceId}`);
 		discardThreadChanges({
+			baselineManifestJson: thread.baselineManifestJson,
 			mount,
 			workingDir: thread.workingDir,
 			sandboxMode: thread.sandboxMode,

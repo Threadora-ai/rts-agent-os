@@ -71,6 +71,7 @@ import {
 	type ThreadUsageSummary,
 	type ToastItem,
 	type TurnCheckpoint,
+	type TurnDeliveryFileRecord,
 	type TurnRewindPreview,
 	type TurnRewindResult,
 	UNBOUND_WORKSPACE_ID,
@@ -84,6 +85,7 @@ import {
 	resolveConfiguredVisionBridgeLabel,
 	resolveDefaultModelSelection,
 } from "./utils/model-resolver.ts";
+import { createThreadFenceTracker } from "./utils/thread-fence.ts";
 
 const CAMPAIGN_TURN_STATUS_RANK: Record<CampaignTurnRecord["status"], number> = {
 	awaiting_confirmation: 0,
@@ -244,6 +246,8 @@ export function App() {
 	const [messages, setMessages] = useState<ThreadMessageRecord[]>([]);
 	const [diff, setDiff] = useState<ThreadDiffFile[]>([]);
 	const [files, setFiles] = useState<Array<{ path: string; size: number }>>([]);
+	const [filesTruncated, setFilesTruncated] = useState(false);
+	const [sessionArtifacts, setSessionArtifacts] = useState<TurnDeliveryFileRecord[] | undefined>(undefined);
 	const [approvals, setApprovals] = useState<ThreadApprovalCard[]>([]);
 	const [pendingQuestions, setPendingQuestions] = useState<ThreadQuestionCard[]>([]);
 	const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -332,6 +336,8 @@ export function App() {
 	const activeThreadIdRef = useRef<string | undefined>(undefined);
 	const activeCampaignIdRef = useRef<string | undefined>(undefined);
 	const activeWorkspaceIdRef = useRef<string | undefined>(undefined);
+	const threadFenceRef = useRef(createThreadFenceTracker());
+	const workbenchOpenRef = useRef(workbenchOpen);
 	const snapshotGenRef = useRef(0);
 	const filesGenRef = useRef(0);
 	const campaignSnapGenRef = useRef(0);
@@ -389,6 +395,27 @@ export function App() {
 		activeWorkspaceIdRef.current = activeWorkspaceId;
 	}, [activeWorkspaceId]);
 
+	useEffect(() => {
+		workbenchOpenRef.current = workbenchOpen;
+	}, [workbenchOpen]);
+
+	const refreshThreadFiles = useCallback(async (targetThreadId?: string) => {
+		const tid = targetThreadId ?? activeThreadIdRef.current;
+		if (!tid) return;
+		const sub = threadFenceRef.current.beginSubOp("files", tid);
+		if (!sub) return;
+		const fGen = ++filesGenRef.current;
+		try {
+			const res = await desktopApi.listThreadFiles(tid);
+			if (fGen === filesGenRef.current && threadFenceRef.current.isSubOpCurrent(sub)) {
+				setFiles(res.files);
+				setFilesTruncated(Boolean(res.truncated));
+			}
+		} catch {
+			// Keep existing list on transient file listing failure
+		}
+	}, []);
+
 	const loadWorkspaceBuildings = useCallback(async (wsId?: string) => {
 		const gen = ++workspaceBuildingsGenRef.current;
 		if (!wsId || wsId === UNBOUND_WORKSPACE_ID) {
@@ -410,11 +437,14 @@ export function App() {
 	const resetNormalSessionState = useCallback(() => {
 		snapshotGenRef.current += 1;
 		filesGenRef.current += 1;
+		threadFenceRef.current.reset();
 		activeThreadIdRef.current = undefined;
 		setActiveThreadId(undefined);
 		setMessages([]);
 		setDiff([]);
 		setFiles([]);
+		setFilesTruncated(false);
+		setSessionArtifacts(undefined);
 		setApprovals([]);
 		setPendingQuestions([]);
 		setCheckpoints([]);
@@ -433,6 +463,7 @@ export function App() {
 		setFocusArtifact(null);
 		setFocusEvidence(null);
 		setRedBlueState(null);
+		setRedBlueBusy(false);
 		setRedBlueLiveStream(null);
 		setActiveCustomAudit(null);
 		setReplyToFinding(null);
@@ -586,103 +617,114 @@ export function App() {
 		return () => window.removeEventListener("keydown", onKeyDown);
 	}, [settingsOpen, workbenchOpen, closeWorkbenchDrawer]);
 
-	const loadThreadSnapshot = useCallback(async (threadId: string) => {
-		const isSwitch = activeThreadIdRef.current !== threadId;
-		const gen = ++snapshotGenRef.current;
-		const fGen = ++filesGenRef.current;
-		if (isSwitch) {
-			activeThreadIdRef.current = undefined;
-			setActiveThreadId(undefined);
-			setMessages([]);
-			setDiff([]);
-			setFiles([]);
-			setApprovals([]);
-			setPendingQuestions([]);
-			setCheckpoints([]);
-			setPendingRewindConflict(null);
-			setThreadStreamStatus(null);
-			setPreview(undefined);
-			setStreamingDraft(undefined);
-			setLiveMetrics(null);
-			setParallelPlan(null);
-			setSubagents([]);
-			setThreadContextMeta({});
-			toolDeltaSeqRef.current.clear();
-			toolEndedRef.current.clear();
-			countedAssistantMsgIdsRef.current.clear();
-			setFocusArtifact(null);
-			setFocusEvidence(null);
-			setRedBlueState(null);
-			setReplyToFinding(null);
-			setApplyError(null);
-		}
-		resyncInFlightRef.current.add(threadId);
-		try {
-			const [snap, filesRes] = await Promise.all([
-				desktopApi.getThreadSnapshot(threadId),
-				desktopApi.listThreadFiles(threadId).catch(() => ({ threadId, files: [] })),
-			]);
-			if (gen !== snapshotGenRef.current) return;
-			if (snap.thread.status !== "running" && snap.thread.status !== "waiting_approval") {
+	const loadThreadSnapshot = useCallback(
+		async (threadId: string) => {
+			const isSwitch = activeThreadIdRef.current !== threadId;
+			const gen = ++snapshotGenRef.current;
+			const fGen = ++filesGenRef.current;
+			if (isSwitch) {
+				threadFenceRef.current.reset();
+				activeThreadIdRef.current = undefined;
+				setActiveThreadId(undefined);
+				setMessages([]);
+				setDiff([]);
+				setFiles([]);
+				setFilesTruncated(false);
+				setSessionArtifacts(undefined);
+				setApprovals([]);
+				setPendingQuestions([]);
+				setCheckpoints([]);
+				setPendingRewindConflict(null);
+				setThreadStreamStatus(null);
+				setPreview(undefined);
+				setStreamingDraft(undefined);
+				setLiveMetrics(null);
 				setParallelPlan(null);
+				setSubagents([]);
+				setThreadContextMeta({});
+				toolDeltaSeqRef.current.clear();
+				toolEndedRef.current.clear();
+				countedAssistantMsgIdsRef.current.clear();
+				setFocusArtifact(null);
+				setFocusEvidence(null);
+				setRedBlueState(null);
+				setRedBlueBusy(false);
+				setReplyToFinding(null);
+				setApplyError(null);
 			}
-			const snapSeq = typeof snap.lastSeq === "number" ? snap.lastSeq : 0;
-			lastAppliedSeqByThreadRef.current.set(snap.thread.threadId, snapSeq);
-			activeThreadIdRef.current = snap.thread.threadId;
-			setActiveThreadId(snap.thread.threadId);
-			if (snap.workspace.kind === "unbound") {
-				setUnboundWorkspace(snap.workspace);
+			resyncInFlightRef.current.add(threadId);
+			try {
+				const snap = await desktopApi.getThreadSnapshot(threadId);
+				if (gen !== snapshotGenRef.current) return;
+				const fenceToken = threadFenceRef.current.enter(snap.thread.threadId, snap.thread.workspaceId);
+				if (snap.thread.status !== "running" && snap.thread.status !== "waiting_approval") {
+					setParallelPlan(null);
+				}
+				const snapSeq = typeof snap.lastSeq === "number" ? snap.lastSeq : 0;
+				lastAppliedSeqByThreadRef.current.set(snap.thread.threadId, snapSeq);
+				activeThreadIdRef.current = snap.thread.threadId;
+				setActiveThreadId(snap.thread.threadId);
+				if (snap.workspace.kind === "unbound") {
+					setUnboundWorkspace(snap.workspace);
+				}
+				const prevWs = activeWorkspaceIdRef.current;
+				activeWorkspaceIdRef.current = snap.thread.workspaceId;
+				setActiveWorkspaceId(snap.thread.workspaceId);
+				if (prevWs !== snap.thread.workspaceId) {
+					void loadWorkspaceBuildings(snap.thread.workspaceId);
+				}
+				setThreads((prev) => {
+					const exists = prev.some((t) => t.threadId === snap.thread.threadId);
+					return exists
+						? prev.map((t) => (t.threadId === snap.thread.threadId ? snap.thread : t))
+						: [snap.thread, ...prev];
+				});
+				setMessages(snap.messages);
+				setDiff(snap.diff);
+				setSessionArtifacts(snap.sessionArtifacts);
+				setApprovals(snap.approvals);
+				setPendingQuestions(snap.pendingQuestions ?? []);
+				setCheckpoints(snap.checkpoints ?? []);
+				setPendingRewindConflict(snap.pendingRewindConflict ?? null);
+				setPreview(snap.preview);
+				setRedBlueState(snap.redBlue ?? null);
+				setActivePlan(snap.activePlan ?? null);
+				if (workbenchOpenRef.current && snap.workspace.kind !== "unbound") {
+					void refreshThreadFiles(snap.thread.threadId);
+				} else if (fGen === filesGenRef.current) {
+					setFiles([]);
+					setFilesTruncated(false);
+				}
+				setStreamingDraft(undefined);
+				setLiveMetrics(null);
+				setSubagents([]);
+				setThreadContextMeta({
+					effectiveThinkingLevel: snap.effectiveThinkingLevel,
+					availableThinkingLevels: snap.availableThinkingLevels,
+					modelCapabilities: snap.modelCapabilities,
+					contextUsage: snap.contextUsage,
+					lastCompaction: snap.lastCompaction,
+				});
+				toolDeltaSeqRef.current.clear();
+				toolEndedRef.current.clear();
+				setApplyError(null);
+				if (snap.workspace.kind === "unbound") {
+					setWorkbenchOpen(false);
+				} else if (snap.messages.length === 0 && snap.diff.length === 0) {
+					setWorkbenchOpen(false);
+				} else if (snap.diff.length > 0) {
+					setWorkbenchTab("diff");
+				}
+				await desktopApi.subscribeThread(snap.thread.threadId, snapSeq);
+				if (gen === snapshotGenRef.current && threadFenceRef.current.isCurrent(fenceToken)) {
+					setThreadStreamStatus({ threadId: snap.thread.threadId, status: "live" });
+				}
+			} finally {
+				resyncInFlightRef.current.delete(threadId);
 			}
-			const prevWs = activeWorkspaceIdRef.current;
-			activeWorkspaceIdRef.current = snap.thread.workspaceId;
-			setActiveWorkspaceId(snap.thread.workspaceId);
-			if (prevWs !== snap.thread.workspaceId) {
-				void loadWorkspaceBuildings(snap.thread.workspaceId);
-			}
-			setThreads((prev) => {
-				const exists = prev.some((t) => t.threadId === snap.thread.threadId);
-				return exists ? prev.map((t) => (t.threadId === snap.thread.threadId ? snap.thread : t)) : [snap.thread, ...prev];
-			});
-			setMessages(snap.messages);
-			setDiff(snap.diff);
-			setApprovals(snap.approvals);
-			setPendingQuestions(snap.pendingQuestions ?? []);
-			setCheckpoints(snap.checkpoints ?? []);
-			setPendingRewindConflict(snap.pendingRewindConflict ?? null);
-			setPreview(snap.preview);
-			setRedBlueState(snap.redBlue ?? null);
-			setActivePlan(snap.activePlan ?? null);
-			if (fGen === filesGenRef.current) {
-				setFiles(filesRes.files);
-			}
-			setStreamingDraft(undefined);
-			setLiveMetrics(null);
-			setSubagents([]);
-			setThreadContextMeta({
-				effectiveThinkingLevel: snap.effectiveThinkingLevel,
-				availableThinkingLevels: snap.availableThinkingLevels,
-				modelCapabilities: snap.modelCapabilities,
-				contextUsage: snap.contextUsage,
-				lastCompaction: snap.lastCompaction,
-			});
-			toolDeltaSeqRef.current.clear();
-			toolEndedRef.current.clear();
-			setApplyError(null);
-			if (snap.workspace.kind === "unbound") {
-				setWorkbenchOpen(false);
-			} else if (snap.messages.length === 0 && snap.diff.length === 0) {
-				setWorkbenchOpen(false);
-			} else if (snap.diff.length > 0) {
-				setWorkbenchTab("diff");
-			}
-			await desktopApi.subscribeThread(snap.thread.threadId, snapSeq);
-			if (gen === snapshotGenRef.current && activeThreadIdRef.current === snap.thread.threadId) {
-				setThreadStreamStatus({ threadId: snap.thread.threadId, status: "live" });
-			}
-		} finally {
-			resyncInFlightRef.current.delete(threadId);
-		}
-	}, [loadWorkspaceBuildings]);
+		},
+		[loadWorkspaceBuildings, refreshThreadFiles],
+	);
 
 	const loadCampaignSnapshot = useCallback(async (campaignId: string) => {
 		const isSwitch = activeCampaignIdRef.current !== campaignId;
@@ -988,18 +1030,12 @@ export function App() {
 					break;
 				}
 				case "thread.diff.changed": {
+					if (evt.threadId !== activeThreadIdRef.current) break;
 					const nextDiff = (evt.data as { diff: ThreadDiffFile[] }).diff;
 					setDiff(nextDiff);
-					const reqThreadId = evt.threadId;
-					const myGen = ++filesGenRef.current;
-					void desktopApi
-						.listThreadFiles(reqThreadId)
-						.then((res) => {
-							if (myGen === filesGenRef.current && activeThreadIdRef.current === reqThreadId) {
-								setFiles(res.files);
-							}
-						})
-						.catch(() => {});
+					if (workbenchOpenRef.current) {
+						void refreshThreadFiles(evt.threadId);
+					}
 					break;
 				}
 				case "thread.message.delta": {
@@ -1141,6 +1177,22 @@ export function App() {
 						const exists = prev.some((m) => m.messageId === message.messageId);
 						return exists ? prev.map((m) => (m.messageId === message.messageId ? message : m)) : [...prev, message];
 					});
+					if (message.role === "assistant" && message.delivery) {
+						const turnItems = message.delivery.turnArtifacts ?? message.delivery.changedFiles;
+						if (turnItems.length > 0) {
+							setSessionArtifacts((prev) => {
+								if (prev === undefined) return prev;
+								const byKey = new Map<string, TurnDeliveryFileRecord>();
+								for (const rec of prev) {
+									byKey.set(rec.path.toLowerCase(), rec);
+								}
+								for (const rec of turnItems) {
+									byKey.set(rec.path.toLowerCase(), rec);
+								}
+								return [...byKey.values()];
+							});
+						}
+					}
 					if (message.role === "assistant") {
 						toolDeltaSeqRef.current.clear();
 						toolEndedRef.current.clear();
@@ -1384,7 +1436,7 @@ export function App() {
 			}
 		});
 		return unsub;
-	}, [loadThreadSnapshot]);
+	}, [loadThreadSnapshot, refreshThreadFiles]);
 
 	// Subscribe to real-time RTS campaign battlefield events
 	useEffect(() => {
@@ -1719,6 +1771,13 @@ export function App() {
 		return workspaces.find((w) => w.workspaceId === targetWsId);
 	}, [workspaces, unboundWorkspace, activeThread, activeWorkspaceId]);
 
+	useEffect(() => {
+		if (appMode !== "normal" || !workbenchOpen) return;
+		if (workbenchTab !== "files" && workbenchTab !== "preview") return;
+		if (!activeThreadId || !activeThread || activeThread.workspaceId === UNBOUND_WORKSPACE_ID) return;
+		void refreshThreadFiles(activeThreadId);
+	}, [appMode, workbenchOpen, workbenchTab, activeThreadId, activeThread?.workspaceId, refreshThreadFiles]);
+
 	const handleSavePreferences = useCallback(
 		(patch: Partial<DesktopPreferences>): Promise<void> => {
 			const run = prefQueueRef.current.then(async () => {
@@ -1799,20 +1858,25 @@ export function App() {
 	);
 
 	const bindWorkspaceOntoActiveThread = async (ws: WorkspaceMountRecord) => {
-		if (!activeThread) return;
+		const before = threadFenceRef.current.getCurrent();
+		if (!activeThread || !before || before.threadId !== activeThread.threadId) return;
 		const res = await desktopApi.bindThreadWorkspace(activeThread.threadId, {
 			workspaceId: ws.workspaceId,
 			sandboxMode: preferences.defaultSandboxMode === "worktree" ? "worktree" : "direct",
 			permissionLevel:
 				preferences.defaultPermissionLevel === "none" ? "read-write" : preferences.defaultPermissionLevel,
 		});
+		if (!threadFenceRef.current.isCurrent(before)) return;
 		const snap = res.snapshot;
+		const boundToken = threadFenceRef.current.updateWorkspace(snap.thread.threadId, snap.thread.workspaceId);
+		if (!boundToken) return;
 		activeWorkspaceIdRef.current = snap.thread.workspaceId;
 		setActiveWorkspaceId(snap.thread.workspaceId);
 		void loadWorkspaceBuildings(snap.thread.workspaceId);
 		setThreads((prev) => prev.map((t) => (t.threadId === snap.thread.threadId ? snap.thread : t)));
 		setMessages(snap.messages);
 		setDiff(snap.diff);
+		setSessionArtifacts(snap.sessionArtifacts);
 		setCheckpoints(snap.checkpoints ?? []);
 		setPendingRewindConflict(snap.pendingRewindConflict ?? null);
 		setThreadContextMeta({
@@ -1822,11 +1886,11 @@ export function App() {
 			contextUsage: snap.contextUsage,
 			lastCompaction: snap.lastCompaction,
 		});
-		const filesRes = await desktopApi
-			.listThreadFiles(snap.thread.threadId)
-			.catch(() => ({ threadId: snap.thread.threadId, files: [] }));
-		if (activeThreadIdRef.current === snap.thread.threadId) {
-			setFiles(filesRes.files);
+		if (workbenchOpenRef.current) {
+			void refreshThreadFiles(snap.thread.threadId);
+		} else {
+			setFiles([]);
+			setFilesTruncated(false);
 		}
 		setSettingsOpen(false);
 	};
@@ -1910,6 +1974,7 @@ export function App() {
 			setActiveWorkspaceId(UNBOUND_WORKSPACE_ID);
 			setWorkspaceBuildings([]);
 		}
+		const createSnapGen = snapshotGenRef.current;
 		try {
 			const res = await desktopApi.createThread({
 				...(targetWsId ? { workspaceId: targetWsId } : {}),
@@ -1926,10 +1991,13 @@ export function App() {
 				}),
 			});
 			setThreads((prev) => [res.thread, ...prev]);
+			if (createSnapGen !== snapshotGenRef.current) return;
 			setSettingsOpen(false);
 			await loadThreadSnapshot(res.thread.threadId);
 		} catch (err) {
-			setBannerError(err instanceof Error ? err.message : String(err));
+			if (createSnapGen === snapshotGenRef.current) {
+				setBannerError(err instanceof Error ? err.message : String(err));
+			}
 		}
 	};
 
@@ -1945,20 +2013,7 @@ export function App() {
 			const remaining = threads.filter((t) => t.threadId !== threadId);
 			setThreads(remaining);
 			if (activeThreadId === threadId) {
-				setActiveThreadId(undefined);
-				setMessages([]);
-				setDiff([]);
-				setApprovals([]);
-				setPendingQuestions([]);
-				setRedBlueState(null);
-				setReplyToFinding(null);
-				setFocusEvidence(null);
-				setStreamingDraft(undefined);
-				setParallelPlan(null);
-				setThreadContextMeta({});
-				toolDeltaSeqRef.current.clear();
-				toolEndedRef.current.clear();
-				countedAssistantMsgIdsRef.current.clear();
+				resetNormalSessionState();
 				await desktopApi.unsubscribeThread();
 				if (remaining.length > 0) {
 					await loadThreadSnapshot(remaining[0].threadId);
@@ -2040,16 +2095,21 @@ export function App() {
 			if (!targetThreadId) {
 				throw new Error("未选择活动线程");
 			}
+			const sub = threadFenceRef.current.beginSubOp("rewind", targetThreadId);
 			resyncInFlightRef.current.add(targetThreadId);
 			try {
 				const res = await desktopApi.rewindThreadToTurn(targetThreadId, turnId);
-				if (activeThreadIdRef.current === targetThreadId) {
+				if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
 					const snap = res.snapshot as ThreadSnapshot;
 					const snapSeq = typeof snap.lastSeq === "number" ? snap.lastSeq : 0;
 					lastAppliedSeqByThreadRef.current.set(targetThreadId, snapSeq);
 					setThreads((prev) => prev.map((t) => (t.threadId === snap.thread.threadId ? snap.thread : t)));
 					setMessages(snap.messages);
 					setDiff(snap.diff);
+					setSessionArtifacts(snap.sessionArtifacts);
+					if (snap.redBlue !== undefined) {
+						setRedBlueState(snap.redBlue);
+					}
 					setApprovals(snap.approvals);
 					setPendingQuestions(snap.pendingQuestions ?? []);
 					setCheckpoints(snap.checkpoints ?? []);
@@ -2067,25 +2127,24 @@ export function App() {
 					});
 					toolDeltaSeqRef.current.clear();
 					toolEndedRef.current.clear();
-					const fGen = ++filesGenRef.current;
-					void desktopApi
-						.listThreadFiles(targetThreadId)
-						.then((fRes) => {
-							if (fGen === filesGenRef.current && activeThreadIdRef.current === targetThreadId) {
-								setFiles(fRes.files);
-							}
-						})
-						.catch(() => {});
+					if (workbenchOpenRef.current) {
+						void refreshThreadFiles(targetThreadId);
+					} else {
+						setFiles([]);
+						setFilesTruncated(false);
+					}
 					await desktopApi.subscribeThread(targetThreadId, snapSeq);
-					setThreadStreamStatus({ threadId: targetThreadId, status: "live" });
-					pushToast("已安全回退到所选轮次之前", "ok");
+					if (threadFenceRef.current.isSubOpCurrent(sub)) {
+						setThreadStreamStatus({ threadId: targetThreadId, status: "live" });
+						pushToast("已安全回退到所选轮次之前", "ok");
+					}
 				}
 				return res;
 			} finally {
 				resyncInFlightRef.current.delete(targetThreadId);
 			}
 		},
-		[pushToast],
+		[pushToast, refreshThreadFiles],
 	);
 
 	const handleResolveRewindConflict = useCallback(
@@ -2161,22 +2220,30 @@ export function App() {
 				completedGenMs: 0,
 			});
 		}
+		const sendSub = threadFenceRef.current.beginSubOp("sendTurn", targetThreadId);
 		try {
 			const clientTurnId = `turn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 			const linkedFindingId = explicitReplyFindingId ?? replyToFinding?.findingId;
+			const reviewChainId =
+				isAutoConverge && redBlueState?.conversationId === targetThreadId
+					? redBlueState.autoConvergeBudget?.reviewChainId
+					: undefined;
 			const res = await desktopApi.sendTurn(targetThreadId, {
 				text,
 				clientTurnId,
 				mode,
+				autoConverge: isAutoConverge,
+				...(reviewChainId ? { reviewChainId } : {}),
 				...(attachmentIds && attachmentIds.length > 0 ? { attachmentIds } : {}),
 				...(linkedFindingId ? { replyToFindingId: linkedFindingId } : {}),
 			});
-			if (linkedFindingId) {
+			const stillHere = sendSub ? threadFenceRef.current.isSubOpCurrent(sendSub) : activeThreadIdRef.current === targetThreadId;
+			if (linkedFindingId && stillHere) {
 				setReplyToFinding(null);
 			}
 			if (res.status === "compacted") {
 				setThreads((prev) => prev.map((t) => (t.threadId === res.thread.threadId ? res.thread : t)));
-				if (activeThreadIdRef.current === targetThreadId) {
+				if (stillHere) {
 					setLiveMetrics(null);
 					if (res.snapshot) {
 						setThreadContextMeta({
@@ -2199,10 +2266,11 @@ export function App() {
 				}).catch(() => {});
 			}
 		} catch (err) {
-			if (wasIdle && activeThreadIdRef.current === targetThreadId) {
+			const stillHere = sendSub ? threadFenceRef.current.isSubOpCurrent(sendSub) : activeThreadIdRef.current === targetThreadId;
+			if (wasIdle && stillHere) {
 				setLiveMetrics(null);
 			}
-			if (activeThreadIdRef.current === targetThreadId) {
+			if (stillHere) {
 				setBannerError(err instanceof Error ? err.message : String(err));
 			}
 			throw err;
@@ -2233,14 +2301,18 @@ export function App() {
 	};
 
 	const handleApplyDiff = async () => {
-		if (!activeThreadId) return;
+		const targetThreadId = activeThreadId;
+		if (!targetThreadId) return;
+		const sub = threadFenceRef.current.beginSubOp("apply", targetThreadId);
 		setApplyError(null);
 		try {
-			const operationId = computeDiffOperationId(activeThreadId, diff);
-			const res = await desktopApi.applyThreadDiff(activeThreadId, undefined, operationId);
+			const operationId = computeDiffOperationId(targetThreadId, diff);
+			const res = await desktopApi.applyThreadDiff(targetThreadId, undefined, operationId);
+			if (!sub || !threadFenceRef.current.isSubOpCurrent(sub)) return;
 			setDiff(res.diff);
 			pushToast("改动已安全写回原项目", "ok");
 		} catch (err) {
+			if (!sub || !threadFenceRef.current.isSubOpCurrent(sub)) return;
 			if (err instanceof KernelApiError && err.status === 409) {
 				const payload = err.payload as { conflictingPaths?: string[]; error?: string } | undefined;
 				setApplyError({
@@ -2256,6 +2328,7 @@ export function App() {
 	const handleToggleRedBlue = useCallback(async () => {
 		const targetThreadId = activeThreadIdRef.current;
 		if (!targetThreadId) return;
+		const sub = threadFenceRef.current.beginSubOp("redBlue", targetThreadId);
 		const thr = threads.find((t) => t.threadId === targetThreadId);
 		const currentlyEnabled = Boolean(redBlueState ? redBlueState.enabled : thr?.redBlueEnabled);
 		const nextEnabled = !currentlyEnabled;
@@ -2263,17 +2336,21 @@ export function App() {
 		setRedBlueBusy(true);
 		try {
 			const res = await desktopApi.toggleConversationRedBlue(targetThreadId, nextEnabled);
-			if (activeThreadIdRef.current === targetThreadId) {
+			if (res.thread) {
+				setThreads((prev) => prev.map((t) => (t.threadId === res.thread!.threadId ? res.thread! : t)));
+			}
+			if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
 				setRedBlueState(res.redBlue);
-				if (res.thread) {
-					setThreads((prev) => prev.map((t) => (t.threadId === res.thread!.threadId ? res.thread! : t)));
-				}
 				pushToast(nextEnabled ? "已开启红蓝双栏审查" : "已收起红蓝审查", "info");
 			}
 		} catch (err) {
-			setBannerError(err instanceof Error ? err.message : String(err));
+			if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
+				setBannerError(err instanceof Error ? err.message : String(err));
+			}
 		} finally {
-			setRedBlueBusy(false);
+			if (!sub || threadFenceRef.current.isSubOpCurrent(sub)) {
+				setRedBlueBusy(false);
+			}
 		}
 	}, [redBlueState, threads, pushToast]);
 
@@ -2338,6 +2415,7 @@ export function App() {
 		async (customAuditPrompt?: string) => {
 			const targetThreadId = activeThreadIdRef.current;
 			if (!targetThreadId) return;
+			const sub = threadFenceRef.current.beginSubOp("redBlue", targetThreadId);
 			const trimmedCustom = customAuditPrompt?.trim() || "";
 			const activeAreas: RedAuditCategory[] =
 				preferences.redBlueFocusAreas && preferences.redBlueFocusAreas.length > 0
@@ -2350,37 +2428,32 @@ export function App() {
 				pushToast(`已将纠察问题交给红方定向复核`, "info");
 			}
 			try {
-				const areaLabelMap: Record<RedAuditCategory, string> = {
-					bug: "漏洞与逻辑边缘",
-					motion_physics: "动效与物理连贯性",
-					visual_craft: "视觉排版与对比度",
-					interaction_ux: "交互触达与反馈",
-					architecture_perf: "结构解耦与性能",
-				};
-				const focusSummary = activeAreas.map((a) => areaLabelMap[a] ?? a).join("、");
-				const opts = {
-					auditFocusAreas: activeAreas,
-					includeOptimizations: true,
-					...(trimmedCustom
-						? {
-								customAuditPrompt: trimmedCustom,
-								goal: `${activeThread?.title || "当前任务"}\n[用户追加红方纠察问题]: ${trimmedCustom}`,
-							}
-						: {
-								customAuditPrompt: `请按侦探审校模式复核改动是否彻底生效、有无回退漏洞，并额外检查以下优化方向是否还有可打磨之处（${focusSummary}）。`,
-							}),
-				};
+				const opts = trimmedCustom
+					? {
+							auditFocusAreas: activeAreas,
+							includeOptimizations: true,
+							customAuditPrompt: trimmedCustom,
+							goal: `${activeThread?.title || "当前任务"}\n[用户追加红方纠察问题]: ${trimmedCustom}`,
+						}
+					: {
+							auditFocusAreas: activeAreas,
+							includeOptimizations: false,
+						};
 				const res = await desktopApi.recheckConversationRedBlue(targetThreadId, opts);
-				if (activeThreadIdRef.current === targetThreadId) {
+				if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
 					setRedBlueState(res.redBlue);
 				}
 			} catch (err) {
-				if (trimmedCustom) {
-					setActiveCustomAudit(null);
+				if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
+					if (trimmedCustom) {
+						setActiveCustomAudit(null);
+					}
+					setBannerError(err instanceof Error ? err.message : String(err));
 				}
-				setBannerError(err instanceof Error ? err.message : String(err));
 			} finally {
-				setRedBlueBusy(false);
+				if (!sub || threadFenceRef.current.isSubOpCurrent(sub)) {
+					setRedBlueBusy(false);
+				}
 			}
 		},
 		[activeThread?.title, preferences.redBlueFocusAreas, pushToast],
@@ -2412,24 +2485,30 @@ export function App() {
 	const handleCancelRedBlue = useCallback(async () => {
 		const targetThreadId = activeThreadIdRef.current;
 		if (!targetThreadId) return;
+		const sub = threadFenceRef.current.beginSubOp("redBlue", targetThreadId);
 		autoConvergeRef.current = { threadId: targetThreadId, rounds: 99, lastReviewRunId: undefined };
 		setBannerError(null);
 		setRedBlueBusy(true);
 		try {
 			const res = await desktopApi.cancelConversationRedBlue(targetThreadId);
-			if (activeThreadIdRef.current === targetThreadId) {
+			if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
 				setRedBlueState(res.redBlue);
 			}
 		} catch (err) {
-			setBannerError(err instanceof Error ? err.message : String(err));
+			if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
+				setBannerError(err instanceof Error ? err.message : String(err));
+			}
 		} finally {
-			setRedBlueBusy(false);
+			if (!sub || threadFenceRef.current.isSubOpCurrent(sub)) {
+				setRedBlueBusy(false);
+			}
 		}
 	}, []);
 
 	const handleAcceptRedBlue = useCallback(async (findingIds?: string[], reason?: string) => {
 		const targetThreadId = activeThreadIdRef.current;
 		if (!targetThreadId) return;
+		const sub = threadFenceRef.current.beginSubOp("redBlue", targetThreadId);
 		setBannerError(null);
 		setRedBlueBusy(true);
 		try {
@@ -2437,13 +2516,17 @@ export function App() {
 				...(findingIds ? { findingIds } : {}),
 				...(reason ? { reason } : {}),
 			});
-			if (activeThreadIdRef.current === targetThreadId) {
+			if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
 				setRedBlueState(res.redBlue);
 			}
 		} catch (err) {
-			setBannerError(err instanceof Error ? err.message : String(err));
+			if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
+				setBannerError(err instanceof Error ? err.message : String(err));
+			}
 		} finally {
-			setRedBlueBusy(false);
+			if (!sub || threadFenceRef.current.isSubOpCurrent(sub)) {
+				setRedBlueBusy(false);
+			}
 		}
 	}, []);
 
@@ -2501,6 +2584,7 @@ export function App() {
 	const handleInspectArtifact = useCallback(
 		async (rawPath: string, mode: "preview" | "files") => {
 			if (!activeThreadId || !activeThread) return;
+			const targetThreadId = activeThreadId;
 			const slashPath = rawPath.replace(/\\/g, "/");
 			const workPrefix = activeThread.workingDir.replace(/\\/g, "/").replace(/\/+$/, "") + "/";
 			const relPath = slashPath.toLowerCase().startsWith(workPrefix.toLowerCase())
@@ -2511,9 +2595,12 @@ export function App() {
 			setWorkbenchTab(mode);
 			setFocusArtifact({ path: relPath, mode, nonce: Date.now() });
 			if (mode === "preview") {
+				const sub = threadFenceRef.current.beginSubOp("preview", targetThreadId);
 				try {
-					const res = await desktopApi.startPreview(activeThreadId, relPath);
-					setPreview(res.preview);
+					const res = await desktopApi.startPreview(targetThreadId, relPath);
+					if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
+						setPreview(res.preview);
+					}
 				} catch {
 					// Fallback silently if file cannot be served
 				}
@@ -2601,10 +2688,16 @@ export function App() {
 	};
 
 	const handleDiscardDiff = async () => {
-		if (!activeThreadId) return;
+		const targetThreadId = activeThreadId;
+		if (!targetThreadId) return;
+		const sub = threadFenceRef.current.beginSubOp("discard", targetThreadId);
 		setApplyError(null);
-		const res = await desktopApi.discardThreadDiff(activeThreadId);
+		const res = await desktopApi.discardThreadDiff(targetThreadId);
+		if (!sub || !threadFenceRef.current.isSubOpCurrent(sub)) return;
 		setDiff(res.diff);
+		if (workbenchOpenRef.current) {
+			void refreshThreadFiles(targetThreadId);
+		}
 	};
 
 	const canToggleWorkbench =
@@ -2645,6 +2738,15 @@ export function App() {
 		if (effectiveRedBlueState.conversationId !== activeThread.threadId) return;
 		if (activeThread.status !== "idle" || redBlueBusy) return;
 		if (effectiveRedBlueState.status !== "issues_found") return;
+		const budget = effectiveRedBlueState.autoConvergeBudget;
+		if (budget && (budget.cancelled || budget.roundsSpent >= budget.maxRounds)) return;
+		if (
+			typeof effectiveRedBlueState.autoConvergeRound === "number" &&
+			typeof effectiveRedBlueState.autoConvergeMaxRounds === "number" &&
+			effectiveRedBlueState.autoConvergeRound >= effectiveRedBlueState.autoConvergeMaxRounds
+		) {
+			return;
+		}
 		const openBlocking = effectiveRedBlueState.findings.filter(
 			(f) => (f.severity === "P0" || f.severity === "P1") && f.status === "open",
 		);
@@ -3296,6 +3398,8 @@ export function App() {
 													thread={activeThread}
 													diff={diff}
 													files={files}
+													filesTruncated={filesTruncated}
+													sessionArtifacts={sessionArtifacts}
 													messages={messages}
 													streamingDraft={streamingDraft}
 													preview={preview}
@@ -3309,19 +3413,27 @@ export function App() {
 													onApplyDiff={handleApplyDiff}
 													onDiscardDiff={handleDiscardDiff}
 													onRefreshFiles={async () => {
-														if (!activeThreadId) return;
-														const res = await desktopApi.listThreadFiles(activeThreadId);
-														setFiles(res.files);
+														const targetThreadId = activeThreadIdRef.current;
+														if (!targetThreadId) return;
+														await refreshThreadFiles(targetThreadId);
 													}}
 													onStartPreview={async (entryPath) => {
-														if (!activeThreadId) return;
-														const res = await desktopApi.startPreview(activeThreadId, entryPath);
-														setPreview(res.preview);
+														const targetThreadId = activeThreadIdRef.current;
+														if (!targetThreadId) return;
+														const sub = threadFenceRef.current.beginSubOp("preview", targetThreadId);
+														const res = await desktopApi.startPreview(targetThreadId, entryPath);
+														if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
+															setPreview(res.preview);
+														}
 													}}
 													onStopPreview={async () => {
-														if (!activeThreadId) return;
-														const res = await desktopApi.stopPreview(activeThreadId);
-														setPreview(res.preview);
+														const targetThreadId = activeThreadIdRef.current;
+														if (!targetThreadId) return;
+														const sub = threadFenceRef.current.beginSubOp("preview", targetThreadId);
+														const res = await desktopApi.stopPreview(targetThreadId);
+														if (sub && threadFenceRef.current.isSubOpCurrent(sub)) {
+															setPreview(res.preview);
+														}
 													}}
 												/>
 											</div>

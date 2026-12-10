@@ -29,7 +29,7 @@ function workspace() {
 	cleanup.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 	const ws = join(root, "ws");
 	mkdirSync(ws);
-	writeFileSync(join(ws, "sample.json"), "{ broken json }");
+	writeFileSync(join(ws, "sample.json"), '{"saveFeedback":false}');
 	writeFileSync(join(ws, "sample.test.mjs"), 'import test from "node:test"; test("sample", () => {});\n');
 	return { ws, root };
 }
@@ -125,6 +125,23 @@ describe("Round 4 live Red-Blue review", () => {
 			workspaceId: rt.threadRuntime.mountWorkspace(ws).workspaceId,
 			mainProviderId: "mock4",
 			mainModelId: "mock",
+		});
+		// A previous UX finding stays open until its behavioral verifier actually passes.
+		rt.store.upsertThreadFinding(threadId, {
+			findingId: "sample-save-feedback",
+			campaignId: threadId,
+			wave: 2,
+			source: "wave2b",
+			category: "interaction_ux",
+			severity: "P1",
+			fingerprint: "save-feedback",
+			revision: 1,
+			sectorId: "main",
+			filePath: "sample.json",
+			lineStart: 1,
+			summary: "保存后没有可见反馈",
+			evidence: '"saveFeedback":false',
+			status: "open",
 		});
 		rt.store.updateThreadRedBlueMeta(threadId, { revision: 1 });
 		const api = await startControlPlaneServer(rt, { host: "127.0.0.1", port: 0, authToken: "test" });

@@ -123,6 +123,7 @@ const CLEARANCE_LABELS: Record<RedBlueClearanceStatus, string> = {
 function formatCheckShortName(run: RedBlueCheckRun): string {
 	switch (run.source) {
 		case "wave1":
+			if (run.checkKey === "wave1:runtime-browser" || run.runtimeEvidence) return "浏览器实测";
 			if (run.checkKey.includes("syntax") || run.title.includes("语法")) return "语法结构";
 			if (run.checkKey.includes("test") || run.title.includes("测试")) return "自动化测试";
 			return run.title.replace(/^Wave 1[AB]?\s*[·•-]\s*/i, "") || "基础实测";
@@ -863,6 +864,29 @@ export function RedReviewPane({
 										</div>
 									</div>
 									<div className="red-check-summary">{selectedCheck.summary}</div>
+									{(selectedCheck.runtimeEvidence || selectedCheck.staging) && (
+										<div className="red-check-meta-chips">
+											{selectedCheck.runtimeEvidence && (
+												<>
+													<span className="red-check-meta-chip">
+														入口: {selectedCheck.runtimeEvidence.entryPath}
+													</span>
+													<span className="red-check-meta-chip">
+														{selectedCheck.runtimeEvidence.reused
+															? "命中缓存收据 · 免重跑"
+															: "真实 Chromium 实测"}
+													</span>
+												</>
+											)}
+											{selectedCheck.staging && (
+												<span className="red-check-meta-chip">
+													{selectedCheck.staging.mode === "scoped" ? "增量隔离" : "完整隔离"}{" "}
+													{selectedCheck.staging.copiedFiles}/
+													{selectedCheck.staging.inventoryFiles} 文件
+												</span>
+											)}
+										</div>
+									)}
 									{(selectedCheck.command || selectedCheck.outputExcerpt) && (
 										<div className="red-check-foot">
 											{selectedCheck.command && (

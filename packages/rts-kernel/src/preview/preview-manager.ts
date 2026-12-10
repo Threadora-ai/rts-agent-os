@@ -136,6 +136,7 @@ export class PreviewManager {
 		workspaceDir: string,
 		entryPath?: string,
 		emitCampaignEvent = false,
+		allowLocalFetch = false,
 	): Promise<PreviewState> {
 		if (this.previews.has(ownerId)) {
 			await this.stopPreview(ownerId, false);
@@ -152,7 +153,7 @@ export class PreviewManager {
 			res.setHeader("Cache-Control", "no-store");
 			res.setHeader(
 				"Content-Security-Policy",
-				"default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; form-action 'none'; base-uri 'self'",
+				`default-src 'self' 'unsafe-inline' data: blob:; connect-src ${allowLocalFetch ? "'self'" : "'none'"}; form-action 'none'; base-uri 'self'`,
 			);
 
 			const method = req.method ?? "GET";

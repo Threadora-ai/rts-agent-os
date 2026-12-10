@@ -46,6 +46,7 @@ import type {
 	ThreadStreamFrame,
 	ThreadStreamStatus,
 	TurnCheckpoint,
+	TurnDeliveryFileRecord,
 	TurnRewindPreview,
 	TurnRewindResult,
 	VaultProviderSummary,
@@ -329,6 +330,8 @@ export const desktopApi = {
 			attachmentIds?: string[];
 			replyToFindingId?: string;
 			redBlueEnabled?: boolean;
+			autoConverge?: boolean;
+			reviewChainId?: string;
 		},
 	): Promise<{ status: "started" | "queued" | "duplicate" | "compacted"; thread: ThreadRecord; snapshot?: ThreadSnapshot }> {
 		return callKernel("POST", `/v1/threads/${encodeURIComponent(threadId)}/turns`, input);
@@ -377,8 +380,23 @@ export const desktopApi = {
 	abortThread(threadId: string): Promise<{ thread: ThreadRecord }> {
 		return callKernel("POST", `/v1/threads/${encodeURIComponent(threadId)}/abort`, {});
 	},
-	listThreadFiles(threadId: string): Promise<{ threadId: string; files: Array<{ path: string; size: number }> }> {
+	listThreadFiles(
+		threadId: string,
+	): Promise<{ threadId: string; files: Array<{ path: string; size: number }>; truncated?: boolean }> {
 		return callKernel("GET", `/v1/threads/${encodeURIComponent(threadId)}/files`);
+	},
+	listThreadArtifacts(
+		threadId: string,
+		scope: "turn" | "session" = "session",
+		turnId?: string,
+	): Promise<{
+		threadId: string;
+		scope: "turn" | "session";
+		baselineId?: string;
+		artifacts: TurnDeliveryFileRecord[];
+	}> {
+		const qs = turnId ? `scope=${encodeURIComponent(scope)}&turnId=${encodeURIComponent(turnId)}` : `scope=${encodeURIComponent(scope)}`;
+		return callKernel("GET", `/v1/threads/${encodeURIComponent(threadId)}/artifacts?${qs}`);
 	},
 	readThreadFile(
 		threadId: string,

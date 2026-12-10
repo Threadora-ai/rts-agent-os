@@ -15,7 +15,12 @@ import type { EcosystemStore } from "../ecosystem/ecosystem-store.ts";
 import { collectCorpusStats, estimateTokensHeuristic } from "../fog/fog-of-war.ts";
 import type { CommanderDecisionGate } from "../gate/decision-gate.ts";
 import { BudgetExhaustedError, type EconomyPowerGovernor, WorkerWatchdog } from "../governor/economy-power.ts";
-import { formatSectorTurnEnvelope } from "../harness/cache-prompt-builder.ts";
+import {
+	extractAssistantCacheStats,
+	formatSectorRoleContext,
+	formatSectorTurnEnvelope,
+	formatThreadResourceContext,
+} from "../harness/cache-prompt-builder.ts";
 import {
 	createSectorSessionHarness,
 	type SectorApprovalContext,
@@ -24,6 +29,7 @@ import {
 import { createIsolatedModelRuntime, type RuntimeKeyStore } from "../providers/presets.ts";
 import { prepareExclusiveLowIntegrityDir } from "../sandbox/sandbox-runner.ts";
 import type { SqliteStore } from "../state/sqlite-store.ts";
+import { screenshotImages } from "../verification/runtime-browser-probe.ts";
 import type { EventEmitterFn, MineLeaseStore } from "../workspace/mine-leases.ts";
 
 export type { WorkerAssignment } from "../contracts/types.ts";
@@ -74,22 +80,6 @@ function resolveWindowsSafeTools(allowedTools: readonly string[], phase: WorkerA
 		return [...new Set(baseAllowed)];
 	}
 	return [...new Set(baseAllowed.filter((t) => t !== "powershell"))];
-}
-
-function estimateAssistantCostUsd(
-	usage: AssistantMessage["usage"],
-	costRates: { input: number; output: number; cacheRead: number; cacheWrite: number },
-): number {
-	if (usage.cost && typeof usage.cost.total === "number" && usage.cost.total > 0) {
-		return usage.cost.total;
-	}
-	const perMillion =
-		(usage.input * costRates.input +
-			usage.output * costRates.output +
-			usage.cacheRead * costRates.cacheRead +
-			usage.cacheWrite * costRates.cacheWrite) /
-		1_000_000;
-	return Number(perMillion.toFixed(6));
 }
 
 function extractTextFromMessage(msg: AgentMessage): string {
@@ -303,7 +293,8 @@ export class PiWorkerAdapter implements WorkerRunner {
 					const outputTokens = msg.usage.output ?? 0;
 					const usedTokens =
 						msg.usage.totalTokens || inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens;
-					const usedCost = estimateAssistantCostUsd(msg.usage, model.cost);
+					const billing = extractAssistantCacheStats(msg, undefined, model);
+					const usedCost = msg.usage.cost?.total || billing.costUsd;
 					totalTokens += usedTokens;
 					totalCostUsd += usedCost;
 
@@ -328,6 +319,7 @@ export class PiWorkerAdapter implements WorkerRunner {
 						outputTokens,
 						totalTokens: usedTokens,
 						costUsd: usedCost,
+						pricingUnknownTokens: billing.pricingUnknownTokens,
 						durationMs,
 						...(generationMs !== undefined ? { generationMs } : {}),
 						...(generationMs !== undefined && generationMs >= 100 && outputTokens > 0
@@ -556,9 +548,18 @@ export class PiWorkerAdapter implements WorkerRunner {
 			extraExtensionFactories: [governorExtension as ExtensionFactory],
 		});
 		const { session } = harness;
+		const resourceContext = [
+			formatSectorRoleContext(assignment.member.systemPrompt),
+			formatThreadResourceContext({
+				skills: harness.resources.bundle.sdkSkills,
+				mcpServersSummary: harness.resources.bundle.mcpPromptSummaryLines,
+			}),
+		]
+			.filter(Boolean)
+			.join("\n\n");
 		const promptText =
 			assignment.phase === "recon"
-				? [harness.resources.staticHooksText, harness.resources.selectedRulesBlock, rawTaskBody]
+				? [resourceContext, harness.resources.staticHooksText, harness.resources.selectedRulesBlock, rawTaskBody]
 						.filter((chunk) => Boolean(chunk?.trim()))
 						.join("\n\n")
 				: formatSectorTurnEnvelope({
@@ -569,7 +570,7 @@ export class PiWorkerAdapter implements WorkerRunner {
 						scopedFiles: scopedCorpus.snippets,
 						ecosystemRulesBlock: harness.resources.selectedRulesBlock,
 						sessionHooksText: harness.resources.staticHooksText,
-						taskBody: rawTaskBody,
+						taskBody: [resourceContext, rawTaskBody].filter(Boolean).join("\n\n"),
 					});
 		const harnessMeta = (): Pick<
 			WorkerRunResult,
@@ -665,7 +666,8 @@ export class PiWorkerAdapter implements WorkerRunner {
 		localAbort.signal.addEventListener("abort", onLocalAbort, { once: true });
 
 		try {
-			await session.prompt(promptText);
+			const images = model.input.includes("image") ? screenshotImages(assignment.runtimeScreenshots ?? []) : [];
+			await session.prompt(promptText, images.length ? { images } : undefined);
 			if (localAbort.signal.aborted) {
 				emitUnit("failed");
 				return {

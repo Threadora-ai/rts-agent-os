@@ -2368,15 +2368,73 @@ button:disabled {
 	opacity: 0.72;
 }
 
+.wb-diff-mode-hint {
+	font-size: 11px;
+	color: var(--text-muted);
+	padding: 2px 7px;
+	border-radius: 6px;
+	background: var(--surface-quiet);
+	border: 1px solid var(--border-subtle);
+}
 .wb-files-layout {
 	flex-direction: row;
 }
 .wb-file-sidebar {
-	width: 185px;
+	width: 215px;
 	border-right: 1px solid var(--border-subtle);
 	display: flex;
 	flex-direction: column;
 	min-height: 0;
+}
+.wb-scope-pills {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	padding: 6px 7px;
+	border-bottom: 1px solid var(--border-subtle);
+	flex-wrap: wrap;
+}
+.wb-scope-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 3px 7px;
+	border-radius: 6px;
+	border: 1px solid var(--border-subtle);
+	background: var(--surface-quiet);
+	color: var(--text-secondary);
+	font-size: 11px;
+	cursor: pointer;
+	transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.wb-scope-pill:hover {
+	color: var(--text-primary);
+	border-color: var(--border);
+}
+.wb-scope-pill.is-active {
+	background: var(--accent-soft);
+	border-color: transparent;
+	color: var(--accent);
+	font-weight: 600;
+}
+.wb-scope-count {
+	font-size: 10px;
+	opacity: 0.78;
+}
+.wb-file-empty {
+	padding: 12px 9px;
+	font-size: 11.5px;
+	color: var(--text-muted);
+	line-height: 1.5;
+}
+.wb-file-truncated-note {
+	margin-top: 6px;
+	padding: 6px 8px;
+	border-radius: 6px;
+	background: var(--surface-quiet);
+	color: var(--text-muted);
+	font-size: 11px;
+	line-height: 1.45;
 }
 .wb-file-filter {
 	padding: 7px;
@@ -2400,6 +2458,11 @@ button:disabled {
 	gap: 2px;
 }
 .wb-file-item {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	width: 100%;
 	text-align: left;
 	padding: 4px 7px;
 	border-radius: 5px;
@@ -2408,9 +2471,27 @@ button:disabled {
 	font-size: 11.5px;
 	font-family: "Cascadia Code", Consolas, monospace;
 	cursor: pointer;
+}
+.wb-file-item-path {
+	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+.wb-file-item-badge {
+	flex-shrink: 0;
+	font-family: inherit;
+	font-size: 10px;
+	padding: 1px 5px;
+	border-radius: 4px;
+	background: var(--surface-quiet);
+	color: var(--text-muted);
+}
+.wb-file-item-badge.act-added {
+	color: var(--ok, #16a34a);
+}
+.wb-file-item-badge.act-deleted {
+	color: var(--danger, #dc2626);
 }
 .wb-file-item:hover {
 	background: var(--bg-elevated);
@@ -9752,6 +9833,23 @@ details.redblue-advisory-box[open]::details-content {
 	display: flex;
 	flex-direction: column;
 	gap: 6px;
+}
+
+.red-check-meta-chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 5px;
+}
+
+.red-check-meta-chip {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 7px;
+	border-radius: 6px;
+	background: var(--surface-quiet);
+	border: 1px solid var(--border-subtle);
+	font-size: 11px;
+	color: var(--text-secondary);
 }
 
 .red-finding-card {

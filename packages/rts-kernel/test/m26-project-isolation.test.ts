@@ -20,8 +20,9 @@ import {
 	type WorkerRunner,
 	WorkspacePublisher,
 } from "@rts/kernel";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import { computeIsometricLayout } from "../../../apps/rts-desktop/src/renderer/components/rts/isometric-layout.ts";
+import { startDesktopReviewProbe } from "./helpers/desktop-review-probe.ts";
 
 const tempDirs: string[] = [];
 
@@ -596,7 +597,10 @@ describe("M2.6 Project Isolation, Persistent Project Buildings, Budget Escalatio
 			},
 		};
 
+		const browser = await startDesktopReviewProbe();
+		onTestFinished(browser.close);
 		const arena = new RedBlueArena({
+			runtimeBrowserProbe: browser.probe,
 			store,
 			publisher,
 			governor,
@@ -611,7 +615,7 @@ describe("M2.6 Project Isolation, Persistent Project Buildings, Budget Escalatio
 			});
 			writeFileSync(
 				join(campaign.workspaceDir, "index.html"),
-				"<!doctype html><html lang='en'><head><meta charset='utf-8'><title>Pavilion</title></head><body><svg viewBox='0 0 400 300' width='400' height='300'><rect width='400' height='300' fill='#f8fafc'/></svg></body></html>\n",
+				"<!doctype html><html lang='en'><head><meta charset='utf-8'><title>Pavilion</title></head><body><svg viewBox='0 0 400 300' width='320' height='240'><rect width='400' height='300' fill='#84b8db'/></svg></body></html>\n",
 				"utf8",
 			);
 			publisher.initWorkspace(campaign.workspaceDir);

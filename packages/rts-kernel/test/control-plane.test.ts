@@ -222,7 +222,7 @@ describe("CampaignCoordinator, DAG Blueprint & HTTP/WS Control Plane", () => {
 			const createRes = await fetch(`${serverHandle.baseUrl}/v1/campaigns`, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ goal: "Build Wuxi OPC portal" }),
+				body: JSON.stringify({ goal: "Build Wuxi OPC portal", includeOptimizations: true }),
 			});
 			expect(createRes.status).toBe(201);
 			const created = (await createRes.json()) as { campaign: { id: string; workspaceDir: string } };

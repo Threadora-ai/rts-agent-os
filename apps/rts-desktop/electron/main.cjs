@@ -1,9 +1,11 @@
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
-const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, session, shell } = require("electron");
 const { KernelHost } = require("./kernel-host.cjs");
+const { runElectronBrowserProbe, startRuntimeProbeBridge } = require("./runtime-probe.cjs");
 const {
 	BUILTIN_DEFAULT_URLS,
 	BUILTIN_ENV_VARS,
@@ -26,6 +28,7 @@ const {
 function parseCliFlags(argv) {
 	let dataDir;
 	let smokeCaptureDir;
+	let probeSelftestDir;
 	let hasUserDataDir = false;
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
@@ -35,16 +38,19 @@ function parseCliFlags(argv) {
 		} else if (arg === "--smoke-capture" && argv[i + 1]) {
 			smokeCaptureDir = path.resolve(argv[i + 1]);
 			i += 1;
+		} else if (arg === "--probe-selftest" && argv[i + 1]) {
+			probeSelftestDir = path.resolve(argv[i + 1]);
+			i += 1;
 		} else if (arg === "--user-data-dir" || arg.startsWith("--user-data-dir=")) {
 			hasUserDataDir = true;
 		}
 	}
-	return { dataDir, smokeCaptureDir, hasUserDataDir };
+	return { dataDir, smokeCaptureDir, probeSelftestDir, hasUserDataDir };
 }
 
 const cli = parseCliFlags(process.argv.slice(2));
 // Unify Electron userData across dev (`@rts/desktop`) and packaged builds so DPAPI safeStorage keeps saved keys intact.
-if (!cli.hasUserDataDir && !cli.smokeCaptureDir) {
+if (!cli.hasUserDataDir && !cli.smokeCaptureDir && !cli.probeSelftestDir) {
 	app.setName("RTS-Agent-OS");
 	app.setPath("userData", path.join(app.getPath("appData"), "RTS-Agent-OS"));
 }
@@ -132,7 +138,7 @@ function isTrustedAppUrl(rawUrl) {
 	}
 }
 
-if (!cli.smokeCaptureDir) {
+if (!cli.smokeCaptureDir && !cli.probeSelftestDir) {
 	const gotLock = app.requestSingleInstanceLock();
 	if (!gotLock) {
 		app.quit();
@@ -142,6 +148,7 @@ if (!cli.smokeCaptureDir) {
 
 let mainWindow = null;
 let kernelHost = null;
+let runtimeProbeBridge = null;
 let kernelStartupError = null;
 
 function themeOverlayColors(theme) {
@@ -201,6 +208,10 @@ const ALLOWED_KERNEL_ROUTES = [
 		pattern: /^\/v1\/threads\/[A-Za-z0-9._-]+\/(?:config|bind-workspace|turns|abort|compact|apply|discard|rewind|preview\/(?:start|stop))$/,
 	},
 	{ methods: ["GET"], pattern: /^\/v1\/threads\/[A-Za-z0-9._-]+\/(?:files|diff|checkpoints)$/ },
+	{
+		methods: ["GET"],
+		pattern: /^\/v1\/threads\/[A-Za-z0-9._-]+\/artifacts(?:\?scope=(?:turn|session)(?:&turnId=[A-Za-z0-9._%-]+)?)?$/,
+	},
 	{
 		methods: ["GET"],
 		pattern: /^\/v1\/threads\/[A-Za-z0-9._-]+\/checkpoints\/[A-Za-z0-9._-]+\/rewind-preview$/,
@@ -513,17 +524,100 @@ async function runSmokeCapture(win, outDir) {
 		],
 	};
 	fs.writeFileSync(path.join(outDir, "smoke-report.json"), JSON.stringify(report, null, 2), "utf8");
+	await runtimeProbeBridge?.close().catch(() => {});
 	await kernelHost?.stop();
 	app.exit(report.ok ? 0 : 1);
 }
 
+async function runProbeSelftest(selftestDir) {
+	const siteDir = path.join(selftestDir, "site");
+	const evidenceRoot = path.join(selftestDir, "evidence");
+	fs.mkdirSync(evidenceRoot, { recursive: true });
+	const cases = JSON.parse(fs.readFileSync(path.join(selftestDir, "cases.json"), "utf8"));
+	const mimeByExt = {
+		".html": "text/html; charset=utf-8",
+		".htm": "text/html; charset=utf-8",
+		".svg": "image/svg+xml; charset=utf-8",
+		".js": "application/javascript; charset=utf-8",
+		".css": "text/css; charset=utf-8",
+	};
+	const server = http.createServer((req, res) => {
+		const url = new URL(req.url || "/", "http://127.0.0.1");
+		const rel = decodeURIComponent(url.pathname).replace(/^\/+/, "") || "index.html";
+		const target = path.resolve(siteDir, rel);
+		if (!target.startsWith(path.resolve(siteDir)) || !fs.existsSync(target)) {
+			res.statusCode = 404;
+			res.end("Not found");
+			return;
+		}
+		const ext = path.extname(target).toLowerCase();
+		res.statusCode = 200;
+		res.setHeader("Content-Type", mimeByExt[ext] || "application/octet-stream");
+		res.end(fs.readFileSync(target));
+	});
+	await new Promise((resolveListen, rejectListen) => {
+		server.once("error", rejectListen);
+		server.listen(0, "127.0.0.1", () => {
+			server.off("error", rejectListen);
+			resolveListen();
+		});
+	});
+	const addr = server.address();
+	const port = typeof addr === "object" && addr ? addr.port : 0;
+	const results = [];
+	try {
+		for (const c of cases) {
+			const url = `http://127.0.0.1:${port}/${c.entryFile}`;
+			const res = await runElectronBrowserProbe(
+				{
+					url,
+					outputDir: path.join(evidenceRoot, c.id),
+					probeInteractions: c.probeInteractions,
+					probeMotion: c.probeMotion,
+					motionDelayMs: c.motionDelayMs,
+					timeoutMs: c.timeoutMs,
+				},
+				{ BrowserWindow, session, evidenceRoot },
+			);
+			results.push({ id: c.id, ...res });
+		}
+		fs.writeFileSync(
+			path.join(selftestDir, "probe-selftest-report.json"),
+			JSON.stringify({ ok: true, results }, null, 2),
+			"utf8",
+		);
+		await new Promise((r) => server.close(() => r()));
+		app.exit(0);
+	} catch (err) {
+		fs.writeFileSync(
+			path.join(selftestDir, "probe-selftest-report.json"),
+			JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err), results }, null, 2),
+			"utf8",
+		);
+		await new Promise((r) => server.close(() => r()));
+		app.exit(1);
+	}
+}
+
 app.whenReady().then(async () => {
+	if (cli.probeSelftestDir) {
+		await runProbeSelftest(cli.probeSelftestDir);
+		return;
+	}
 	fs.mkdirSync(dataDir, { recursive: true });
+	try {
+		runtimeProbeBridge = await startRuntimeProbeBridge({ dataDir, BrowserWindow, session });
+	} catch {
+		runtimeProbeBridge = null;
+	}
 	kernelHost = new KernelHost({
 		appRoot,
 		dataDir,
 		vaultFile,
 		releaseManifestPath: releaseIdentity.manifestPath,
+		...(runtimeProbeBridge
+			? { runtimeProbeUrl: runtimeProbeBridge.url, runtimeProbeToken: runtimeProbeBridge.token }
+			: {}),
 		onThreadEvent: (evt) => {
 			if (mainWindow && !mainWindow.isDestroyed()) {
 				mainWindow.webContents.send("rts:thread-event", evt);
@@ -1409,12 +1503,16 @@ app.on("before-quit", (event) => {
 	quitting = true;
 	event.preventDefault();
 	void (async () => {
+		await runtimeProbeBridge?.close().catch(() => {});
 		await kernelHost?.stop();
 		app.exit(0);
 	})();
 });
 
 app.on("window-all-closed", () => {
+	if (cli.probeSelftestDir || cli.smokeCaptureDir) {
+		return;
+	}
 	if (process.platform !== "darwin") {
 		app.quit();
 	}

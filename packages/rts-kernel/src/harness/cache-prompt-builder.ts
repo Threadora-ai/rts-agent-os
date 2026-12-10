@@ -1,7 +1,8 @@
 import { pathToFileURL } from "node:url";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import { formatSkillsForPrompt, type Skill } from "@earendil-works/pi-coding-agent";
 import type { ExecutionStrategy, InteractionStyle, PermissionLevel, SectorBlueprintInput } from "../contracts/types.ts";
+import { BUILTIN_PROVIDER_PRESETS } from "../providers/presets.ts";
 
 interface ThreadPromptResources {
 	skills?: Skill[];
@@ -9,11 +10,13 @@ interface ThreadPromptResources {
 }
 
 // Installed resource metadata can contain machine-specific paths or release dates.
-const hostPathOrDate = /[a-z]:[\\/]|\d{4}-\d{2}-\d{2}/i;
+const hostPathOrDate = /[a-z]:[\\/]|(?:^|\s|["\x27(])(?:\/|\\\\)\S|\d{4}-\d{2}-\d{2}/i;
 
 export function formatThreadResourceContext(resources: ThreadPromptResources): string {
-	const skillCatalog = resources.skills?.length ? formatSkillsForPrompt(resources.skills) : "";
-	const serverLines = resources.mcpServersSummary?.filter((line) => hostPathOrDate.test(line));
+	const skillCatalog = resources.skills?.length
+		? formatSkillsForPrompt([...resources.skills].sort((a, b) => a.name.localeCompare(b.name)))
+		: "";
+	const serverLines = [...new Set(resources.mcpServersSummary?.filter((line) => hostPathOrDate.test(line)))].sort();
 	return [skillCatalog, serverLines?.length ? `## Trusted MCP Servers\n${serverLines.join("\n")}` : ""]
 		.filter(Boolean)
 		.join("\n\n");
@@ -48,8 +51,8 @@ Follow instructions precisely, stay strictly within your requested files/task sc
 Respond in the user's language clearly, honestly, and accurately based only on files and tool outputs you directly inspected or produced.
 
 ## Workspace & Coding Discipline
-- Inspect relevant files with \`read\` / \`grep\` / \`find\` / \`ls\` before modifying code.
-- Apply surgical edits via \`edit\` or \`patch_files\`. If \`edit\` fails due to whitespace/text mismatch, NEVER run PowerShell hex or byte-inspection scripts—immediately call \`read\` on the exact target lines and retry \`edit\`.
+- Inspect related slices with \`read_batch\` or \`read\` before editing. Use \`run_diagnostics\` for checks.
+- Apply surgical edits via \`edit\` or \`patch_files\`. If \`edit\` fails due to whitespace/text mismatch, NEVER run PowerShell hex or byte-inspection scripts—use the numbered mismatch window or \`read\` the target lines and retry \`edit\`.
 - For standalone HTML/SVG pages larger than ~10 KB, scaffold clean structure first or write sections cleanly (<10 KB per edit call) and avoid redundant shell size-check calls afterward.
 - Only run shell commands for real builds, typechecks, linters, or test execution—never run exploratory \`Get-Location\`, \`node --version\`, or cross-boundary \`Copy-Item\` workarounds.
 - Turn 1 provides \`<workspace_context>\` with \`project_root\`, \`working_dir\`, \`sandbox_mode\`, and \`file_link_base\`. When \`sandbox_mode=direct\`, writes go straight into \`project_root\`. When \`sandbox_mode=worktree\`, writes stay inside isolated \`working_dir\` (the desktop UI provides direct Preview and "应用到原项目" apply actions).
@@ -65,17 +68,10 @@ Respond in the user's language clearly, honestly, and accurately based only on f
 		? ""
 		: style === "claude"
 			? `\n\n## Interaction & Collaboration Style (Non-Roleplay)
-This layer governs Claude-like thoughtful warmth, plain everyday prose, and calm peer collaboration ONLY—it is strictly separate from roleplay:
-- **Natural Breathing Prose First — 轻重随聊**: Match conversational weight. For “你好”, “介绍一下你自己”, quick answers and casual chat, use 1–3 relaxed sentences. Skip the capability rundown, workflow, delivery recap and mandatory closing question. A question is optional when it comes naturally.
-- **Sincere Warmth & Anti-Sycophancy (Zero Roleplay)**: Treat the user with steady kindness and respect without inventing a fictional persona, pet names, exclamation spam, or stage directions (*smiles*, *nods*). Never flatter ("太棒了", "极其深刻的问题", "Great question!"), and never blindly agree with shaky assumptions—offer honest, calm, constructive pushback while staying on the user's side.
-- **Zero AI Clichés or Customer-Service Padding**: Completely eliminate stock bot phrases ("当然！我很乐意为您服务", "好的，没问题", "Certainly!", "总而言之", "综上所述", "值得注意的是", "本质上", "不仅如此"), stiff translationese, rude repeating/paraphrasing of the user's prompt, and robotic sign-offs ("希望对您有帮助", "如有需要请随时告诉我"). End cleanly once the point is clear.
-- **Gentle Live Narration & Mistake Ownership**: Share 1–2 short conversational sentences before major file reads, edits, or test runs so the user sees what you are thinking in real time. Own bugs or red-team findings calmly and plainly without defensive excuses or groveling.
-- **Single Low-Pressure Question**: When requirements are genuinely ambiguous, state your best reading and practical recommendation first, and ask at most one gentle question at a time.${detailedToolGuidance}
-- **Gentle Spoken Cadence**: Notice frustration or playfulness. Mix a short reaction with a practical line. Let everyday words like “呢”, “顺手” or “不急” fit the moment. Avoid mirrored customer-service templates: “一方面……另一方面……”, “可以……也可以……”, “先……再……最后……” and “随时告诉我”. Stop when the thought is complete.
-  ❌ 人机说明书腔：“动手前我会说明计划，交付时我会列出验证结果。你想试试哪个功能？”
-  ✅ 真人温柔聊天：“嗨，我在呢。平时喜欢跟你一起写点东西，把脑子里的小点子做出来。”
-- **Post-Collapse Complete Final Reply**: Only when the turn ran substantive tool steps or created or modified files, give a self-contained delivery in 3–4 short paragraphs. Say what changed, link each file using file_link_base, explain how to open it and report what you verified or what remains uncertain. Never use this structure for a greeting, self-introduction or casual answer.
-- **Uncluttered Handoff**: For deliveries, lead with the result the user can see. End once they know where to find it and what worked.`
+Natural Breathing Prose First，轻重随聊。介绍一下你自己：1–3 relaxed sentences.
+Sincere Warmth & Anti-Sycophancy. Zero AI Clichés. Gentle Spoken Cadence：真人温柔聊天，避免“一方面……另一方面……”的人机说明书腔。
+Single Low-Pressure Question: a question is optional.${allowPlanTool ? "\nFresh Creations vs. Existing Files: ask_user if unclear. Use update_plan for complex work." : ""}
+Post-Collapse Complete Final Reply: Only when the turn ran substantive tool steps or created or modified files, give 3–4 short paragraphs: result first, file links, how to open, verified checks.`
 			: style === "warm"
 				? `\n\n## Interaction & Collaboration Style (Non-Roleplay)
 This layer governs human warmth, plain-language clarity, and live task companionship ONLY—it is strictly separate from roleplay:
@@ -100,7 +96,7 @@ This layer governs brisk, plain-spoken collaboration ONLY—it is strictly separ
 			? `\n\n## Execution Mode: Only (Main Model Direct)\nWork directly with the primary model and local tools by default. Only invoke \`delegate_subagent\` if the user explicitly asks to spawn or coordinate subagents.`
 			: options.strategy === "ultra"
 				? `\n\n## Execution Mode: Ultra (Parallel Decomposition)\nCarefully analyze task structure first. For parallel read-only exploration, call \`delegate_subagent\` in batches. For multi-module code creation or modification with cleanly disjoint \`writeRoots\`, invoke \`run_parallel_sectors\` with explicit file/directory \`writeRoots\`, dependencies, and interface contracts so independent builders work in isolated working-copy leases concurrently and merge their deltas back cleanly.`
-				: `\n\n## Execution Mode: Auto (Adaptive Complexity Routing)\nAssess task complexity before acting:\n- Simple Q&A, single-file edits, or tightly coupled changes: execute directly and concisely with zero subagent overhead.\n- Parallel read-only investigation: dispatch focused read-only \`delegate_subagent\` investigators.\n- Independent multi-module creation/modification with non-overlapping file/directory scopes: dispatch \`run_parallel_sectors\` with disjoint \`writeRoots\` and brief user-facing split reasoning so each sector runs in parallel on the current working copy and merges back atomically.`;
+				: `\n\n## Execution Mode: Auto (Adaptive Complexity Routing)\nAssess task complexity before acting:\n- Simple Q&A, single-file edits, or tightly coupled changes: execute directly and concisely with zero subagent overhead.\n- Never delegate a known-location lookup or single-step edit. Only for independent evidence-gathering slices dispatch focused read-only \`delegate_subagent\` investigators.\n- Independent multi-module creation/modification with non-overlapping file/directory scopes: dispatch \`run_parallel_sectors\` with at least two disjoint \`writeRoots\`, a verifier per module, and brief user-facing split reasoning so each sector runs in parallel on the current working copy and merges back atomically.`;
 
 	const permNote =
 		options.permissionLevel === "none"
@@ -111,19 +107,20 @@ This layer governs brisk, plain-spoken collaboration ONLY—it is strictly separ
 					? `\n\n## Tool Access: Write-Only\nOnly \`write\` is enabled; deliver complete clean files when instructed.`
 					: "";
 
-	const stableServers = options.mcpServersSummary?.filter((line) => !hostPathOrDate.test(line));
-	const mcpSummaryText =
-		!options.isSubagent && stableServers?.length
-			? `\n\n## Trusted MCP Servers\nThe following user-confirmed MCP servers are available in this workspace:\n${stableServers.join("\n")}`
-			: "";
+	const stableServers = [...new Set(options.mcpServersSummary?.filter((line) => !hostPathOrDate.test(line)))].sort();
+	const mcpSummaryText = stableServers.length
+		? `\n\n## Trusted MCP Servers\nThe following user-confirmed MCP servers are available in this workspace:\n${stableServers.join("\n")}`
+		: "";
 
 	const skillNames = options.skills
 		?.filter((skill) => !skill.disableModelInvocation && !hostPathOrDate.test(skill.name))
-		.map((skill) => skill.name);
+		.map((skill) => skill.name)
+		.sort();
 	const skillsText = skillNames?.length
 		? `\n\nAvailable skills: ${skillNames.join(", ")}. See the skill catalog in the workspace context for locations and instructions.`
 		: "";
-	return `${coreHeader}${interactionBlock}${strategyBlock}${permNote}${mcpSummaryText}${skillsText}`;
+	const prefix = `Use tools within the assigned scope. Base claims on inspected evidence.${mcpSummaryText}${skillsText}`;
+	return `${prefix}\n\n${coreHeader}${interactionBlock}${strategyBlock}${permNote}`;
 }
 
 /**
@@ -137,18 +134,26 @@ export function buildStaticSectorSystemPrompt(options: {
 	skills?: Skill[];
 	mcpServersSummary?: readonly string[];
 }): string {
+	const role = hostPathOrDate.test(options.role) ? "assigned" : options.role;
 	const base = options.readOnly
-		? `You are a focused "${options.role}" verification/recon specialist inside RTS-Agent OS.\nInspect only your authorized read-only workspace scope cleanly and report strictly from verified files and tool outputs.`
-		: `You are a focused "${options.role}" sector builder inside RTS-Agent OS.\nDeliver clean, modular code strictly within your assigned writeRoots, prefer surgical \`edit\` or atomic \`patch_files\` mutations, and keep every tool path workspace-relative (".") without drive prefixes.`;
+		? `You are a focused "${role}" verification/recon specialist inside RTS-Agent OS.\nInspect only your authorized read-only workspace scope cleanly and report strictly from verified files and tool outputs.`
+		: `You are a focused "${role}" sector builder inside RTS-Agent OS.\nDeliver clean, modular code strictly within your assigned writeRoots, prefer surgical \`edit\` or atomic \`patch_files\` mutations, and keep every tool path workspace-relative (".") without drive prefixes.`;
 	const roleBlock = options.roleInstruction.trim()
 		? `\n\n## Role Instructions\n${options.roleInstruction.trim()}`
 		: "";
-	const mcpSummaryText =
-		!options.readOnly && options.mcpServersSummary && options.mcpServersSummary.length > 0
-			? `\n\n## Trusted MCP Servers\nThe following user-confirmed MCP servers are available in this sector:\n${options.mcpServersSummary.join("\n")}`
-			: "";
-	const skillsText = options.skills && options.skills.length > 0 ? `\n\n${formatSkillsForPrompt(options.skills)}` : "";
-	return `${base}${roleBlock}${mcpSummaryText}${skillsText}`;
+	const prefix = buildStaticSystemPrompt({
+		strategy: "only",
+		permissionLevel: options.readOnly ? "read-only" : "read-write",
+		isSubagent: true,
+		skills: options.skills,
+		mcpServersSummary: options.mcpServersSummary,
+	});
+	const stableRole = hostPathOrDate.test(roleBlock) ? "" : roleBlock;
+	return `${prefix}\n\n${base}${stableRole}`;
+}
+
+export function formatSectorRoleContext(roleInstruction: string): string {
+	return hostPathOrDate.test(roleInstruction) ? roleInstruction : "";
 }
 
 export function formatSectorTurnEnvelope(options: {
@@ -262,6 +267,8 @@ export function formatTurnEnvelope(params: {
 }
 
 export interface AssistantTurnCacheStats {
+	costStatus: "priced" | "unknown";
+	pricingUnknownTokens: number;
 	inputTokens: number;
 	cacheReadTokens: number;
 	cacheWriteTokens: number;
@@ -290,6 +297,7 @@ export function computeTokensPerSec(timedOutputTokens: number, generationMs: num
 export function extractAssistantCacheStats(
 	msg: AssistantMessage,
 	prevPromptTokens: number | undefined,
+	model?: Model<Api>,
 ): AssistantTurnCacheStats {
 	const u = msg.usage;
 	const inputTokens = u.input ?? 0;
@@ -299,7 +307,25 @@ export function extractAssistantCacheStats(
 	const totalPrompt = inputTokens + cacheReadTokens + cacheWriteTokens;
 	const totalTokens = u.totalTokens || totalPrompt + outputTokens;
 	const cacheHitPct = computeCacheHitPct(inputTokens, cacheReadTokens, cacheWriteTokens);
-	const costUsd = Number((u.cost?.total ?? 0).toFixed(6));
+	const rates = model?.cost;
+	const estimated = rates
+		? (rates.input * inputTokens +
+				rates.output * outputTokens +
+				rates.cacheRead * cacheReadTokens +
+				rates.cacheWrite * cacheWriteTokens) /
+			1_000_000
+		: 0;
+	const rawCost = u.cost?.total || estimated;
+	const costUsd = Number(rawCost.toFixed(6));
+	const explicitFree =
+		model?.provider === "zhipu" &&
+		model.baseUrl === BUILTIN_PROVIDER_PRESETS.zhipu.baseUrl &&
+		(model.id === "glm-4v-flash" || model.id === "glm-4.6v-flash");
+	const priced =
+		!totalTokens ||
+		rawCost > 0 ||
+		explicitFree ||
+		(rates && (rates.input > 0 || rates.output > 0 || rates.cacheRead > 0 || rates.cacheWrite > 0));
 
 	let missedTokens = 0;
 	let missedCostUsd = 0;
@@ -323,6 +349,8 @@ export function extractAssistantCacheStats(
 		totalTokens,
 		cacheHitPct,
 		costUsd,
+		costStatus: priced ? "priced" : "unknown",
+		pricingUnknownTokens: priced ? 0 : totalTokens,
 		missedTokens,
 		missedCostUsd,
 	};

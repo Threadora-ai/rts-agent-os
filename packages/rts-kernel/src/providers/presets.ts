@@ -22,7 +22,16 @@ export interface ProviderPreset {
 	}>;
 }
 
-function chatModel(id: string, reasoning: boolean, input: ("text" | "image")[]): ProviderPreset["models"][number] {
+// Reference snapshot 2026-12-10, domestic online retail. Fixed accounting FX: CNY 7 / USD.
+// Values below are CNY per million tokens, before discounts. No separate cache creation fee.
+function chatModel(
+	id: string,
+	reasoning: boolean,
+	input: ("text" | "image")[],
+	inputCny: number,
+	outputCny: number,
+	cachedCny: number,
+): ProviderPreset["models"][number] {
 	return {
 		id,
 		name: id,
@@ -30,7 +39,7 @@ function chatModel(id: string, reasoning: boolean, input: ("text" | "image")[]):
 		input,
 		contextWindow: 128_000,
 		maxTokens: 8192,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		cost: { input: inputCny / 7, output: outputCny / 7, cacheRead: cachedCny / 7, cacheWrite: 0 },
 	};
 }
 
@@ -42,9 +51,11 @@ export const BUILTIN_PROVIDER_PRESETS: Readonly<Record<string, ProviderPreset>> 
 		api: "openai-completions",
 		defaultApiKeyEnvVar: "ZHIPU_API_KEY",
 		models: [
-			chatModel("glm-4.6v-flash", true, ["text", "image"]),
-			chatModel("glm-4v-flash", false, ["text", "image"]),
-			chatModel("glm-4.5", true, ["text"]),
+			// https://open.bigmodel.cn/pricing — both Flash vision endpoints are explicitly free.
+			chatModel("glm-4.6v-flash", true, ["text", "image"], 0, 0, 0),
+			chatModel("glm-4v-flash", false, ["text", "image"], 0, 0, 0),
+			// GLM-4.5 input <32K, output >=0.2K.
+			chatModel("glm-4.5", true, ["text"], 3, 14, 0.6),
 		],
 	},
 	dashscope: {
@@ -54,9 +65,10 @@ export const BUILTIN_PROVIDER_PRESETS: Readonly<Record<string, ProviderPreset>> 
 		api: "openai-completions",
 		defaultApiKeyEnvVar: "DASHSCOPE_API_KEY",
 		models: [
-			chatModel("qwen3-coder-plus", true, ["text"]),
-			chatModel("qwen-vl-max", false, ["text", "image"]),
-			chatModel("qwq-plus", true, ["text"]),
+			// https://help.aliyun.com/zh/model-studio/model-pricing — Beijing first tier, implicit cache.
+			chatModel("qwen3-coder-plus", true, ["text"], 4, 16, 0.8),
+			chatModel("qwen-vl-max", false, ["text", "image"], 1.6, 4, 0.32),
+			chatModel("qwq-plus", true, ["text"], 1.6, 4, 1.6),
 		],
 	},
 	moonshot: {
@@ -65,7 +77,11 @@ export const BUILTIN_PROVIDER_PRESETS: Readonly<Record<string, ProviderPreset>> 
 		baseUrl: "https://api.moonshot.cn/v1",
 		api: "openai-completions",
 		defaultApiKeyEnvVar: "MOONSHOT_API_KEY",
-		models: [chatModel("kimi-k2-thinking", true, ["text"]), chatModel("kimi-k2.5", true, ["text", "image"])],
+		// https://platform.kimi.com/docs/pricing/chat — K2 standard, cache hit / miss billed separately.
+		models: [
+			chatModel("kimi-k2-thinking", true, ["text"], 4, 16, 1),
+			chatModel("kimi-k2.5", true, ["text", "image"], 4, 21, 0.7),
+		],
 	},
 	deepseek: {
 		id: "deepseek",
@@ -516,9 +532,17 @@ export async function createIsolatedModelRuntime(options: {
 					Array.isArray(em.input) &&
 					em.input.length === expectedInput.length &&
 					em.input.every((val, idx) => val === expectedInput[idx]);
-				if (!matches) {
+				const pricedHere = ["zhipu", "dashscope", "moonshot"].includes(preset.id);
+				if (
+					!matches ||
+					(pricedHere &&
+						(em.cost.input !== pm.cost.input ||
+							em.cost.output !== pm.cost.output ||
+							em.cost.cacheRead !== pm.cost.cacheRead ||
+							em.cost.cacheWrite !== pm.cost.cacheWrite))
+				) {
 					needsUpdate = true;
-					return { ...em, input: expectedInput };
+					return { ...em, input: expectedInput, ...(pricedHere ? { cost: pm.cost } : {}) };
 				}
 				return em;
 			});
@@ -593,7 +617,7 @@ export async function createIsolatedModelRuntime(options: {
 					baseUrl: effectiveBaseUrl,
 					...thinking,
 					input: customInput,
-					cost: customDef?.cost ?? { input: 0.3, output: 1.2, cacheRead: 0, cacheWrite: 0 },
+					cost: customDef?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 					contextWindow: customDef?.contextWindow ?? 128_000,
 					maxTokens: customDef?.maxTokens ?? 16_384,
 				},
@@ -626,7 +650,7 @@ export async function createIsolatedModelRuntime(options: {
 					maxTokens,
 					thinkingLevelMap,
 					compat,
-					cost: { input: 0.3, output: 1.2, cacheRead: 0, cacheWrite: 0 },
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				},
 			],
 		});

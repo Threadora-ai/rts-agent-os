@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, existsSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { auditPortableZipEntries } from "./zip-audit.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const appRoot = resolve(__dirname, "..");
@@ -46,6 +47,22 @@ if (tarRes.status !== 0 || !existsSync(zipPath)) {
 	throw new Error(`Failed to create portable zip (exit ${tarRes.status}): ${tarRes.stderr || tarRes.stdout}`);
 }
 
+const listRes = spawnSync("tar.exe", ["-tf", zipFileName], {
+	cwd: betaParentDir,
+	encoding: "utf8",
+	windowsHide: true,
+	maxBuffer: 32 * 1024 * 1024,
+});
+if (listRes.status !== 0) {
+	rmSync(zipPath, { force: true });
+	throw new Error(`Failed to audit portable zip contents (exit ${listRes.status}): ${listRes.stderr || listRes.stdout}`);
+}
+const zipAudit = auditPortableZipEntries((listRes.stdout || "").split(/\r?\n/));
+if (!zipAudit.ok) {
+	rmSync(zipPath, { force: true });
+	throw new Error(`Portable ZIP privacy audit failed:\n${zipAudit.violations.join("\n")}`);
+}
+
 const hash = createHash("sha256");
 await new Promise((resolveHash, rejectHash) => {
 	const rs = createReadStream(zipPath);
@@ -67,6 +84,8 @@ console.log(
 			sha256Path,
 			sizeBytes,
 			sha256,
+			zipEntryCount: zipAudit.checkedCount,
+			zipAuditPassed: true,
 		},
 		null,
 		2,

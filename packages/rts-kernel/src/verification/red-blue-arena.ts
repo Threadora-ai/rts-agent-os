@@ -1,10 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
-	copyFileSync,
 	existsSync,
 	fstatSync,
-	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readdirSync,
@@ -17,7 +15,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { extname, join } from "node:path";
 import type { BarracksRegistry } from "../barracks/registry.ts";
 import type {
 	CampaignRecord,
@@ -50,6 +48,13 @@ import type { WorkerRunner } from "../workers/pi-worker.ts";
 import type { EventEmitterFn } from "../workspace/mine-leases.ts";
 import { isPathWithinRoots, normalizeRelativeScope, resolveCandidateToRelativeScope } from "../workspace/path-guard.ts";
 import type { WorkspacePublisher } from "../workspace/publisher.ts";
+import {
+	createHttpRuntimeBrowserProbe,
+	type RuntimeBrowserProbe,
+	type RuntimeScreenshot,
+} from "./runtime-browser-probe.ts";
+import { inspectBrowserEntry } from "./runtime-review.ts";
+import { stageVerificationFiles, type VerificationStaging, verificationFiles } from "./verification-staging.ts";
 
 export interface RedBlueVerificationResult {
 	revision: number;
@@ -80,6 +85,7 @@ async function runStreamingCritic(
 	stream: Pick<RedBlueStreamDeltaPayload, "conversationId" | "reviewRunId" | "checkRunId" | "round" | "revision">,
 	emit?: RedBlueVerifyCallbacks["onStreamDelta"],
 ) {
+	signal.throwIfAborted();
 	if (!emit) return worker.run(assignment, signal);
 	let buffer = "";
 	let kind: "thinking" | "text" = "text";
@@ -124,6 +130,8 @@ async function runStreamingCritic(
 }
 
 export interface VerificationCoverage {
+	runtimeRechecks?: ReadonlyMap<string, string>;
+	verifiedBehaviorFindingIds?: ReadonlySet<string>;
 	revision: number;
 	round: number;
 	auditedFiles: Set<string>;
@@ -200,14 +208,15 @@ function lineAtOffset(content: string, offset: number): number {
 	return content.slice(0, offset).split("\n").length;
 }
 
-function listFilesForVerify(rootDir: string): string[] {
+function listFilesForVerify(rootDir: string, includeDist = false): string[] {
 	if (!existsSync(rootDir)) return [];
 	const out: string[] = [];
 	const walk = (relPrefix: string): void => {
 		const dirPath = relPrefix ? join(rootDir, relPrefix) : rootDir;
 		const entries = readdirSync(dirPath, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
 		for (const entry of entries) {
-			if (EXCLUDED_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
+			if ((EXCLUDED_DIRS.has(entry.name) && !(includeDist && entry.name === "dist")) || entry.isSymbolicLink())
+				continue;
 			const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
 			if (entry.isDirectory()) {
 				walk(relPath);
@@ -218,6 +227,45 @@ function listFilesForVerify(rootDir: string): string[] {
 	};
 	walk("");
 	return out;
+}
+
+interface DeterministicReceipt {
+	checks: {
+		checkId: string;
+		artifactHash: string;
+		outcome: "passed" | "failed" | "not-run" | "unknown";
+		coveredFindingIds: string[];
+		run: RedBlueCheckRun;
+	}[];
+	candidates: CandidateFinding[];
+	coverage: Pick<
+		VerificationCoverage,
+		"wave1SyntaxComplete" | "wave1TestsExecuted" | "wave1TestsPassed" | "wave2aComplete" | "wave3Complete"
+	>;
+}
+
+function verificationDigest(root: string, files: string[], signal: AbortSignal): string {
+	const digest = createHash("sha256");
+	const buf = Buffer.allocUnsafe(65536);
+	for (const path of [...files].sort()) {
+		signal.throwIfAborted();
+		const fd = openSync(join(root, path), "r");
+		const hash = createHash("sha256");
+		try {
+			for (let n = readSync(fd, buf); n; n = readSync(fd, buf)) hash.update(buf.subarray(0, n));
+		} finally {
+			closeSync(fd);
+		}
+		digest.update(path).update("\0").update(hash.digest());
+	}
+	return digest.digest("hex");
+}
+
+/** Recognize completed, non-skipped cases in common runner summaries. */
+export function hasPassingTestCases(output: string): boolean {
+	return /(?:\b[1-9]\d*\s+(?:passed|passing|tests? passed)\b|^\s*(?:[#ℹ]\s*)?pass\s+[1-9]\d*\b|^\s*ok\s+\d+\s+-\s+(?![^\n]*#\s*(?:skip|todo))\S)/im.test(
+		output,
+	);
 }
 
 const STREAM_HASH_CHUNK_BYTES = 64 * 1024;
@@ -403,7 +451,7 @@ export function verifyHtmlSvgContent(relPath: string, content: string, goal: str
 			summary: `<svg> in ${relPath} contains zero drawable vector primitives`,
 			evidence: "Expected <path>, <circle>, <ellipse>, <rect>, <polygon>, <polyline>, or <line> elements",
 		});
-	} else if (svgGoal && primitiveMatches.length < 4) {
+	} else if (/(?:\bscenes?\b|complex landscape|复杂插画|场景)/i.test(goal) && primitiveMatches.length < 4) {
 		issues.push({
 			severity: "P1",
 			ruleId: "wave1-svg-minimal-primitives",
@@ -495,6 +543,7 @@ function scanStaticRules(
 	content: string,
 	wave: 2 | 3,
 	revision: number,
+	enableForbiddenIp = false,
 ): Array<Omit<CandidateFinding, "wave" | "source">> {
 	const findings: Array<Omit<CandidateFinding, "wave" | "source">> = [];
 	const rules: Array<{
@@ -554,10 +603,21 @@ function scanStaticRules(
 				];
 
 	const lines = content.replace(/\r\n/g, "\n").split("\n");
+	const codeLines = lines
+		.join("\n")
+		.replace(
+			/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\/\*[\s\S]*?(?:\*\/|(?![\s\S]))|<!--[\s\S]*?(?:-->|(?![\s\S]))|\/\/[^\n]*|^\s*#[^\n]*)/gm,
+			(match, quoted: string | undefined) => quoted ?? match.replace(/[^\n]/g, " "),
+		)
+		.split("\n");
+	const document = /\.(?:mdx?|txt|rst|adoc)$/i.test(relPath);
 	for (const rule of rules) {
 		for (let idx = 0; idx < lines.length; idx += 1) {
 			const line = lines[idx];
-			if (rule.pattern.test(line)) {
+			if (rule.ruleId === "wave3-forbidden-ip" && !enableForbiddenIp) continue;
+			const codeOnly = rule.ruleId === "wave3-placeholder-marker" || rule.ruleId === "wave2-dynamic-eval";
+			if (codeOnly && document) continue;
+			if (rule.pattern.test(codeOnly ? codeLines[idx] : line)) {
 				const quote = line.trim().slice(0, 200);
 				const lineNum = idx + 1;
 				findings.push({
@@ -737,8 +797,8 @@ function verifyWave2bCandidate(
 			item.lineEnd !== undefined ? item.lineEnd : Math.min(totalLines, item.lineStart + evLineSpan - 1);
 		if (targetEnd < item.lineStart || targetEnd > totalLines) return null;
 
-		const winStart = Math.max(0, item.lineStart - 1 - 2);
-		const winEnd = Math.min(totalLines - 1, targetEnd - 1 + 2);
+		const winStart = item.lineStart - 1;
+		const winEnd = targetEnd - 1;
 		const windowText = normalizeQuoteForMatch(lines.slice(winStart, winEnd + 1).join("\n"));
 		if (!windowText.includes(normEvidence)) {
 			return null;
@@ -844,6 +904,29 @@ export function reconcileFindingsClearance(params: {
 		const fileCovered = coverage.auditedFiles.has(normPath) || coverage.deletedFiles.has(normPath);
 
 		if (source === "wave1") {
+			if (prev.ruleId?.startsWith("runtime-")) {
+				const checkId = coverage.runtimeRechecks?.get(normPath);
+				decisions.push(
+					checkId
+						? {
+								finding: prev,
+								action: "cleared",
+								nextStatus: "repaired",
+								clearanceStatus: "rechecked_passed",
+								clearanceNote: "Chromium 重新加载并实测后未复现",
+								clearedAtRevision: revision,
+								clearedByCheckRunId: checkId,
+							}
+						: {
+								finding: prev,
+								action: "not_rechecked",
+								nextStatus: "open",
+								clearanceStatus: "not_rechecked",
+								clearanceNote: "未取得该入口的新运行时证据",
+							},
+				);
+				continue;
+			}
 			const isTestRule =
 				prev.ruleId === "wave1-npm-test-failed" ||
 				prev.ruleId === "wave1-node-test-failed" ||
@@ -923,7 +1006,15 @@ export function reconcileFindingsClearance(params: {
 		}
 
 		if (source === "wave2b") {
-			if (coverage.wave2bComplete && fileCovered) {
+			const behavioral =
+				prev.category === "motion_physics" ||
+				prev.category === "interaction_ux" ||
+				prev.category === "visual_craft";
+			if (
+				coverage.wave2bComplete &&
+				fileCovered &&
+				(!behavioral || coverage.verifiedBehaviorFindingIds?.has(prev.findingId))
+			) {
 				const withTests = coverage.wave1TestsExecuted && coverage.wave1TestsPassed;
 				decisions.push({
 					finding: prev,
@@ -972,28 +1063,6 @@ export function reconcileFindingsClearance(params: {
 		}
 	}
 	return decisions;
-}
-
-function copyWorkspaceForVerify(workspaceDir: string, verifyDir: string): void {
-	mkdirSync(verifyDir, { recursive: true });
-	const copyDir = (relPrefix: string): void => {
-		const srcDir = relPrefix ? join(workspaceDir, relPrefix) : workspaceDir;
-		const entries = readdirSync(srcDir, { withFileTypes: true });
-		for (const entry of entries) {
-			if (EXCLUDED_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
-			const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-			const srcPath = join(workspaceDir, relPath);
-			const dstPath = join(verifyDir, relPath);
-			if (entry.isDirectory()) {
-				mkdirSync(dstPath, { recursive: true });
-				copyDir(relPath);
-			} else if (entry.isFile()) {
-				mkdirSync(dirname(dstPath), { recursive: true });
-				copyFileSync(srcPath, dstPath);
-			}
-		}
-	};
-	copyDir("");
 }
 
 function attachNodeModulesJunction(workspaceDir: string, verifyDir: string): string | undefined {
@@ -1046,6 +1115,7 @@ function canonicalLookupFilePath(
 }
 
 export interface RedBlueArenaDependencies {
+	runtimeBrowserProbe?: RuntimeBrowserProbe;
 	store: SqliteStore;
 	publisher?: WorkspacePublisher;
 	barracks: BarracksRegistry;
@@ -1057,12 +1127,18 @@ export interface RedBlueArenaDependencies {
 
 export class RedBlueArena {
 	private readonly deps: RedBlueArenaDependencies;
+	private readonly probe?: RuntimeBrowserProbe;
+	// An explicit module extension fixes the Node parser mode independently of the project. Store no file contents.
+	private readonly parsedModules = new Set<string>();
 
 	constructor(deps: RedBlueArenaDependencies) {
 		this.deps = deps;
+		this.probe = deps.runtimeBrowserProbe ?? createHttpRuntimeBrowserProbe();
 	}
 
 	async verifyRevision(params: {
+		enableForbiddenIp?: boolean;
+		includeOptimizations?: boolean;
 		campaign: CampaignRecord;
 		sectors: readonly SectorBlueprint[];
 		verifyRoot: string;
@@ -1079,20 +1155,38 @@ export class RedBlueArena {
 			throw new Error("WorkspacePublisher is required for campaign verifyRevision");
 		}
 		const { campaign, sectors } = params;
-		const verifyDir = join(params.verifyRoot, `rev-${campaign.revision}-r${params.round}`);
-		mkdirSync(dirname(verifyDir), { recursive: true });
-		await this.deps.publisher.prepareStagingView(campaign.id, campaign.workspaceDir, verifyDir, campaign.revision);
-		if (existsSync(verifyDir)) {
-			prepareExclusiveLowIntegrityDir(verifyDir);
-		}
-		const junctionPath = attachNodeModulesJunction(campaign.workspaceDir, verifyDir);
-
+		const verifyDir = join(params.verifyRoot, `rev-${campaign.revision}-r${params.round}-${randomUUID()}`);
 		const m2Meta = this.deps.store.getCampaignM2Meta(campaign.id);
 		const mountRootPath = m2Meta?.source?.kind === "mount" ? m2Meta.source.rootPath : undefined;
-
+		let junctionPath: string | undefined;
 		try {
+			const { changedPaths, staging } = await this.deps.publisher.withCampaignLock(campaign.id, () => {
+				const all = listFilesForVerify(campaign.workspaceDir);
+				const baseline = m2Meta?.baselineManifest;
+				let changedPaths: string[] | undefined;
+				if (mountRootPath && baseline) {
+					const present = new Set(all);
+					changedPaths = all.filter(
+						(path) =>
+							path !== ".rts-campaign.json" &&
+							(!baseline[path] ||
+								fileDiffersFromBaseline(join(campaign.workspaceDir, path), baseline[path], params.signal)),
+					);
+					changedPaths.push(...Object.keys(baseline).filter((path) => !present.has(path)));
+				}
+				const plan = verificationFiles(campaign.workspaceDir, all, changedPaths);
+				const staging = { mode: plan.mode, copiedFiles: 0, copiedBytes: 0, inventoryFiles: all.length };
+				stageVerificationFiles(campaign.workspaceDir, verifyDir, plan.files, staging, params.signal);
+				return { changedPaths, staging };
+			});
+			prepareExclusiveLowIntegrityDir(verifyDir);
+			junctionPath = attachNodeModulesJunction(campaign.workspaceDir, verifyDir);
 			return await this.verifyTargetDir({
 				mode: "campaign",
+				staging,
+				changedPaths,
+				enableForbiddenIp: params.enableForbiddenIp ?? campaign.enableForbiddenIp,
+				includeOptimizations: params.includeOptimizations ?? campaign.includeOptimizations,
 				conversationId: campaign.id,
 				revision: campaign.revision,
 				round: params.round,
@@ -1126,6 +1220,7 @@ export class RedBlueArena {
 	}
 
 	async verifyDirectory(params: {
+		enableForbiddenIp?: boolean;
 		reviewRunId?: string;
 		customAuditPrompt?: string;
 		conversationId: string;
@@ -1152,31 +1247,77 @@ export class RedBlueArena {
 			params.verifyRoot,
 			`thread-${params.conversationId.slice(-8)}-rev-${params.revision}-r${params.round}-${randomUUID().slice(0, 6)}`,
 		);
-		copyWorkspaceForVerify(params.workspaceDir, verifyDir);
-		if (existsSync(verifyDir)) {
-			prepareExclusiveLowIntegrityDir(verifyDir);
-		}
-		const junctionPath = attachNodeModulesJunction(params.workspaceDir, verifyDir);
-
-		const syntheticSector: SectorBlueprint = {
-			sectorId: "main",
-			name: "Primary Thread",
-			role: "builder",
-			objective: params.goal,
-			dependsOn: [],
-			readRoots: ["."],
-			writeRoots: ["."],
-			contracts: [],
-			acceptanceChecks: [],
-			status: "active",
-			hp: 100,
-			maxHp: 100,
-			updatedAt: new Date().toISOString(),
+		const inventory = listFilesForVerify(params.workspaceDir, params.changedPaths !== undefined);
+		const plan = verificationFiles(params.workspaceDir, inventory, params.changedPaths);
+		const files = plan.files;
+		const staging: VerificationStaging = {
+			mode: plan.mode,
+			copiedFiles: 0,
+			copiedBytes: 0,
+			inventoryFiles: inventory.length,
 		};
-
+		const artifactHash = verificationDigest(params.workspaceDir, files, params.signal);
+		const cacheKey = JSON.stringify([
+			2,
+			process.version,
+			params.revision,
+			params.goal,
+			params.changedPaths && [...params.changedPaths].sort(),
+			params.includeOptimizations === true,
+			params.enableForbiddenIp === true,
+			artifactHash,
+		]);
+		const behavioralRecheck = params.existingOpenFindings?.some(
+			(f) =>
+				f.severity !== "P2" &&
+				(f.category === "interaction_ux" || f.category === "visual_craft" || f.category === "motion_physics"),
+		);
+		const cached = behavioralRecheck
+			? undefined
+			: this.deps.store.getVerificationReceipt(params.conversationId, cacheKey);
+		const receipt: DeterministicReceipt | undefined = cached ? JSON.parse(cached) : undefined;
+		const needsBrowser = Boolean(
+			this.probe && (params.changedPaths ?? files).some((f) => /\.(?:html?|svg)$/i.test(f)),
+		);
+		const reviewPlan = receipt
+			? verificationFiles(params.workspaceDir, inventory, params.changedPaths, "preview")
+			: plan;
+		const needed = !receipt || needsBrowser || params.enableLlmRedCritic !== false ? reviewPlan.files : [];
+		staging.mode = reviewPlan.mode;
+		let junctionPath: string | undefined;
 		try {
+			stageVerificationFiles(params.workspaceDir, verifyDir, needed, staging, params.signal);
+			prepareExclusiveLowIntegrityDir(verifyDir);
+			if (!receipt) junctionPath = attachNodeModulesJunction(params.workspaceDir, verifyDir);
+
+			const syntheticSector: SectorBlueprint = {
+				sectorId: "main",
+				name: "Primary Thread",
+				role: "builder",
+				objective: params.goal,
+				dependsOn: [],
+				readRoots: ["."],
+				writeRoots: ["."],
+				contracts: [],
+				acceptanceChecks: [],
+				status: "active",
+				hp: 100,
+				maxHp: 100,
+				updatedAt: new Date().toISOString(),
+			};
+
 			return await this.verifyTargetDir({
 				mode: "thread",
+				staging,
+				receipt,
+				inventory: files,
+				cacheKey:
+					!receipt &&
+					verificationDigest(verifyDir, listFilesForVerify(verifyDir, true), params.signal) === artifactHash
+						? cacheKey
+						: undefined,
+				artifactHash,
+				enableForbiddenIp: params.enableForbiddenIp,
 				reviewRunId: params.reviewRunId,
 				customAuditPrompt: params.customAuditPrompt,
 				conversationId: params.conversationId,
@@ -1191,7 +1332,7 @@ export class RedBlueArena {
 				defaultModelId: params.defaultModelId,
 				criticThinkingLevel: params.criticThinkingLevel,
 				auditFocusAreas: params.auditFocusAreas,
-				includeOptimizations: params.includeOptimizations ?? true,
+				includeOptimizations: params.includeOptimizations === true,
 				sectors: [syntheticSector],
 				...(params.changedPaths ? { changedPaths: params.changedPaths } : {}),
 				...(params.turnId ? { turnId: params.turnId } : {}),
@@ -1213,6 +1354,12 @@ export class RedBlueArena {
 	}
 
 	private async verifyTargetDir(params: {
+		staging?: VerificationStaging;
+		cacheKey?: string;
+		artifactHash?: string;
+		receipt?: DeterministicReceipt;
+		inventory?: string[];
+		enableForbiddenIp?: boolean;
 		reviewRunId?: string;
 		customAuditPrompt?: string;
 		mode: "campaign" | "thread";
@@ -1244,13 +1391,13 @@ export class RedBlueArena {
 		const reviewRunId = params.reviewRunId ?? `rb_${revision}_${round}_${randomUUID().slice(0, 8)}`;
 		const isMounted = Boolean(params.isMounted);
 		const baselineManifest = params.baselineManifest ?? {};
-		const allFiles = listFilesForVerify(verifyDir);
+		const allFiles = params.inventory ?? listFilesForVerify(verifyDir);
 		const existingFilesByLower = new Map(allFiles.map((f) => [f.toLowerCase(), f]));
 
 		let auditFiles: string[];
 		let deletedFiles: string[] = [];
 
-		if (params.mode === "campaign" && isMounted) {
+		if (params.mode === "campaign" && isMounted && params.changedPaths === undefined) {
 			auditFiles = allFiles.filter((relPath) => {
 				if (relPath === ".rts-campaign.json") return false;
 				const baselineEntry = baselineManifest[relPath];
@@ -1258,7 +1405,7 @@ export class RedBlueArena {
 				return fileDiffersFromBaseline(join(verifyDir, relPath), baselineEntry, params.signal);
 			});
 			deletedFiles = Object.keys(baselineManifest).filter((p) => !existingFilesByLower.has(p.toLowerCase()));
-		} else if (params.changedPaths && params.changedPaths.length > 0) {
+		} else if (params.changedPaths !== undefined) {
 			const seenChanged = new Set<string>();
 			auditFiles = [];
 			for (const rawChanged of params.changedPaths) {
@@ -1297,6 +1444,7 @@ export class RedBlueArena {
 		const checkRunIdsBySource: Partial<Record<RedBlueWaveSource, string>> = {};
 
 		const emitCheckRun = (run: RedBlueCheckRun): RedBlueCheckRun => {
+			if (params.staging) run.staging = params.staging;
 			const existingIdx = checkRuns.findIndex((c) => c.checkRunId === run.checkRunId);
 			if (existingIdx >= 0) {
 				checkRuns[existingIdx] = run;
@@ -1320,14 +1468,18 @@ export class RedBlueArena {
 			params.callbacks?.onArenaMessage?.(msg);
 		};
 
+		const deterministicCandidates: CandidateFinding[] = [];
 		const materializeCandidate = (c: CandidateFinding): VerificationFinding | undefined => {
+			if (params.cacheKey && c.source !== "wave2b") deterministicCandidates.push(c);
 			const sectorId = resolveOwningSector(c.filePath, sectors);
-			const issueKey = computeStableIssueKey({
-				ruleId: c.ruleId,
-				filePath: c.filePath,
-				evidence: c.evidence,
-				summary: c.summary,
-			});
+			const issueKey = c.ruleId.startsWith("runtime-")
+				? c.ruleId + "|" + c.filePath
+				: computeStableIssueKey({
+						ruleId: c.ruleId,
+						filePath: c.filePath,
+						evidence: c.evidence,
+						summary: c.summary,
+					});
 			const fpSeed = `${c.wave}|${c.severity}|${c.ruleId}|${sectorId}|${c.filePath}|${c.lineStart ?? 0}`;
 			const fingerprint = createHash("sha256").update(fpSeed).digest("hex").slice(0, 16);
 			if (seenFingerprints.has(fingerprint) || seenIssueKeys.has(issueKey)) return undefined;
@@ -1394,753 +1546,907 @@ export class RedBlueArena {
 			return savedFinding;
 		};
 
-		// =========================================================================
-		// Wave 1A: Deterministic Syntax, JSON & HTML/SVG Structure Check (streamed)
-		// =========================================================================
-		const syntaxCheckRunId = `chk_${randomUUID().slice(0, 10)}`;
-		checkRunIdsBySource.wave1 = syntaxCheckRunId;
-		const syntaxStartMs = Date.now();
-		emitCheckRun({
-			checkRunId: syntaxCheckRunId,
-			conversationId,
-			reviewRunId,
-			round,
-			revision,
-			source: "wave1",
-			checkKey: "wave1:syntax-static-markup",
-			title: "Wave 1 · 语法与静态结构检查",
-			status: "running",
-			cwdLabel: "staging-verify",
-			findingIds: [],
-			summary: "正在校验修改文件中的 JS/JSON/HTML/SVG 结构...",
-			startedAt: new Date(syntaxStartMs).toISOString(),
-		});
-
-		const syntaxCandidates: CandidateFinding[] = [];
-		const testFiles: string[] = [];
-		const jsCheckTargets: Array<{ relPath: string; fullPath: string }> = [];
-		let checkedStructuredTargets = 0;
-		let syntaxTimedOut = false;
-
-		for (const relPath of auditFiles) {
-			if (params.signal.aborted) break;
-			if (relPath === ".rts-campaign.json" || BINARY_OR_LOCK_FILES.has(relPath)) continue;
-			const ext = extname(relPath).toLowerCase();
-			if (BINARY_EXTENSIONS.has(ext)) continue;
-
-			const fullPath = join(verifyDir, relPath);
-			const content = readSmallTextFile(fullPath);
-
-			if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
-				jsCheckTargets.push({ relPath, fullPath });
-				checkedStructuredTargets += 1;
-				if (/(?:^|\/)[^/]+\.(?:test|spec)\.(?:m|c)?js$/i.test(relPath)) {
-					testFiles.push(relPath);
+		const runDeterministicChecks = async (): Promise<DeterministicReceipt["coverage"]> => {
+			if (params.receipt) {
+				const ids = new Map(
+					params.receipt.checks.map(({ checkId }) => [checkId, "chk_" + randomUUID().slice(0, 10)]),
+				);
+				const findingsByCheck = new Map<string, string[]>();
+				for (const candidate of params.receipt.candidates) {
+					const checkRunId = ids.get(candidate.checkRunId ?? "");
+					const saved = materializeCandidate({
+						...candidate,
+						checkRunId,
+						evidenceRefs: candidate.evidenceRefs?.map((ref) =>
+							ref.kind === "command" && checkRunId ? { ...ref, checkRunId } : ref,
+						),
+					});
+					if (saved && checkRunId)
+						findingsByCheck.set(checkRunId, [...(findingsByCheck.get(checkRunId) ?? []), saved.findingId]);
 				}
-			} else if (ext === ".json" && content !== undefined) {
-				checkedStructuredTargets += 1;
-				try {
-					JSON.parse(content);
-				} catch (err) {
-					syntaxCandidates.push({
-						wave: 1,
-						source: "wave1",
-						severity: "P0",
-						ruleId: "wave1-json-syntax",
-						filePath: relPath,
-						lineStart: 1,
-						lineEnd: 1,
-						summary: `JSON 语法无效: ${relPath}`,
-						evidence: err instanceof Error ? err.message : String(err),
-						checkRunId: syntaxCheckRunId,
-						verdict: "confirmed",
-						evidenceRefs: [
-							buildCodeQuoteFromContent(content, relPath, revision, 1, 1),
-							{ kind: "rule", ruleId: "wave1-json-syntax", confidence: "deterministic" },
-						],
+				for (const { run } of params.receipt.checks) {
+					const checkRunId = ids.get(run.checkRunId)!;
+					if (run.source !== "wave1" || run.status !== "not_applicable")
+						checkRunIdsBySource[run.source] = checkRunId;
+					emitCheckRun({
+						...run,
+						checkRunId,
+						round,
+						reviewRunId,
+						findingIds: findingsByCheck.get(checkRunId) ?? [],
+						durationMs: 0,
+						summary: "复用同内容检查收据：" + run.summary,
 					});
 				}
-			} else if ((ext === ".html" || ext === ".htm" || ext === ".svg") && content !== undefined) {
-				checkedStructuredTargets += 1;
-				const htmlIssues = verifyHtmlSvgContent(relPath, content, goal);
-				for (const issue of htmlIssues) {
-					syntaxCandidates.push({
-						wave: 1,
-						source: "wave1",
-						severity: issue.severity,
-						ruleId: issue.ruleId,
-						filePath: relPath,
-						lineStart: issue.lineStart,
-						lineEnd: issue.lineStart,
-						summary: issue.summary,
-						evidence: issue.evidence,
-						verifierCmd: issue.verifierCmd,
-						checkRunId: syntaxCheckRunId,
-						verdict: issue.severity === "P2" ? "advisory" : "confirmed",
-						evidenceRefs: [
-							buildCodeQuoteFromContent(content, relPath, revision, issue.lineStart ?? 1, issue.lineStart ?? 1),
-							{ kind: "rule", ruleId: issue.ruleId, confidence: "deterministic" },
-						],
-					});
-				}
+				return params.receipt.coverage;
 			}
-		}
-
-		if (!params.signal.aborted && jsCheckTargets.length > 0) {
-			const extraEnv = nodeExecExtraEnv();
-			const jsChecks = await runWithConcurrency(jsCheckTargets, 4, async (target) => ({
-				target,
-				check: await runSandboxedProcess(process.execPath, ["--check", target.fullPath], {
-					mode: "low-integrity",
-					workingDir: verifyDir,
-					networkGuard: "node-and-proxy-deny",
-					timeoutMs: 15_000,
-					signal: params.signal,
-					...(extraEnv ? { extraEnv } : {}),
-				}),
-			}));
-			for (const { target, check } of jsChecks) {
-				if (check.timedOut) syntaxTimedOut = true;
-				if (check.aborted || params.signal.aborted) continue;
-				if (check.exitCode !== 0 || check.timedOut) {
-					const excerpt = (check.stderr || check.stdout || "node --check failed").trim().slice(0, 600);
-					const cmdRef: CommandEvidenceRef = {
-						kind: "command",
-						checkRunId: syntaxCheckRunId,
-						command: "node",
-						args: ["--check", target.relPath],
-						cwdLabel: "staging-verify",
-						exitCode: check.exitCode,
-						timedOut: check.timedOut,
-						cancelled: check.aborted,
-						excerpt,
-					};
-					const content = readSmallTextFile(target.fullPath) ?? "";
-					syntaxCandidates.push({
-						wave: 1,
-						source: "wave1",
-						severity: "P0",
-						ruleId: "wave1-js-syntax",
-						filePath: target.relPath,
-						lineStart: 1,
-						lineEnd: 1,
-						summary: `JS 模块/语法校验失败 (${target.relPath})`,
-						evidence: excerpt,
-						verifierCmd: `node --check ${target.relPath}`,
-						checkRunId: syntaxCheckRunId,
-						verdict: "confirmed",
-						evidenceRefs: [
-							cmdRef,
-							...(content ? [buildCodeQuoteFromContent(content, target.relPath, revision, 1, 1)] : []),
-						],
-					});
-				}
-			}
-		}
-
-		const syntaxFindingIds: string[] = [];
-		for (const c of syntaxCandidates) {
-			const saved = materializeCandidate(c);
-			if (saved) syntaxFindingIds.push(saved.findingId);
-		}
-		const syntaxStatus: RedBlueCheckStatus = params.signal.aborted
-			? "cancelled"
-			: syntaxTimedOut
-				? "timed_out"
-				: syntaxFindingIds.length > 0
-					? "failed"
-					: checkedStructuredTargets === 0
-						? "not_applicable"
-						: "passed";
-		const wave1SyntaxComplete =
-			syntaxStatus === "passed" || syntaxStatus === "failed" || syntaxStatus === "not_applicable";
-		emitCheckRun({
-			checkRunId: syntaxCheckRunId,
-			conversationId,
-			reviewRunId,
-			round,
-			revision,
-			source: "wave1",
-			checkKey: "wave1:syntax-static-markup",
-			title: "Wave 1 · 语法与静态结构检查",
-			status: syntaxStatus,
-			...(jsCheckTargets.length > 0
-				? { command: "node", args: ["--check", `<${jsCheckTargets.length} files>`] }
-				: {}),
-			cwdLabel: "staging-verify",
-			exitCode: syntaxStatus === "passed" ? 0 : syntaxFindingIds.length > 0 ? 1 : null,
-			durationMs: Date.now() - syntaxStartMs,
-			summary:
-				syntaxStatus === "cancelled"
-					? "语法检查已中止"
-					: syntaxStatus === "timed_out"
-						? "语法检查超时"
-						: syntaxStatus === "not_applicable"
-							? "本次变更不含 JS/JSON/HTML/SVG 校验目标"
-							: syntaxFindingIds.length > 0
-								? `发现 ${syntaxFindingIds.length} 项语法或静态结构错误`
-								: `已通过 ${checkedStructuredTargets} 个目标文件的语法与结构校验`,
-			findingIds: syntaxFindingIds,
-			startedAt: new Date(syntaxStartMs).toISOString(),
-			completedAt: new Date().toISOString(),
-		});
-
-		// =========================================================================
-		// Wave 1B: Deterministic Unit & Integration Tests (streamed immediately)
-		// =========================================================================
-		const touchedSectorIds = new Set(
-			[...auditFiles.filter((f) => f !== ".rts-campaign.json"), ...deletedFiles].map((relPath) =>
-				resolveOwningSector(relPath, sectors),
-			),
-		);
-		const touchedWriteRoots = sectors.filter((s) => touchedSectorIds.has(s.sectorId)).map((s) => s.writeRoots);
-		const testFileSet = new Set(testFiles);
-		for (const relPath of allFiles) {
-			if (testFileSet.has(relPath)) continue;
-			if (!/(?:^|\/)[^/]+\.(?:test|spec)\.(?:m|c)?js$/i.test(relPath)) continue;
-			if (!isMounted || touchedWriteRoots.some((roots) => isPathWithinRoots(relPath, roots))) {
-				testFileSet.add(relPath);
-			}
-		}
-		const orderedTestFiles = [...testFileSet].sort((a, b) => a.localeCompare(b));
-
-		const pkgRel = existingFilesByLower.get("package.json");
-		const shouldCheckPkgTest = !isMounted || auditFiles.length > 0 || deletedFiles.length > 0;
-		let packageHasTestScript = false;
-		if (pkgRel && shouldCheckPkgTest) {
-			const pkgContent = readSmallTextFile(join(verifyDir, pkgRel));
-			if (pkgContent !== undefined) {
-				try {
-					const parsed = JSON.parse(pkgContent) as Record<string, unknown>;
-					if (parsed.scripts && typeof parsed.scripts === "object") {
-						const testCmd = (parsed.scripts as Record<string, unknown>).test;
-						if (typeof testCmd === "string" && testCmd.trim() && !/no test specified/i.test(testCmd)) {
-							packageHasTestScript = true;
-						}
-					}
-				} catch {
-					// Invalid package.json syntax already captured in Wave 1A.
-				}
-			}
-		}
-
-		const testsCheckRunId = `chk_${randomUUID().slice(0, 10)}`;
-		const testsStartMs = Date.now();
-		let wave1TestsExecuted = false;
-		let wave1TestsPassed = false;
-		const testFindingIds: string[] = [];
-
-		if (params.signal.aborted) {
+			// =========================================================================
+			// Wave 1A: Deterministic Syntax, JSON & HTML/SVG Structure Check (streamed)
+			// =========================================================================
+			const syntaxCheckRunId = `chk_${randomUUID().slice(0, 10)}`;
+			checkRunIdsBySource.wave1 = syntaxCheckRunId;
+			const syntaxStartMs = Date.now();
 			emitCheckRun({
-				checkRunId: testsCheckRunId,
+				checkRunId: syntaxCheckRunId,
 				conversationId,
 				reviewRunId,
 				round,
 				revision,
 				source: "wave1",
-				checkKey: "wave1:unit-tests",
-				title: "Wave 1 · 项目单测与验收命令",
-				status: "cancelled",
-				cwdLabel: "staging-verify",
-				summary: "任务已取消，跳过单元测试",
-				findingIds: [],
-				startedAt: new Date(testsStartMs).toISOString(),
-				completedAt: new Date().toISOString(),
-			});
-		} else if (packageHasTestScript) {
-			checkRunIdsBySource.wave1 = testsCheckRunId;
-			emitCheckRun({
-				checkRunId: testsCheckRunId,
-				conversationId,
-				reviewRunId,
-				round,
-				revision,
-				source: "wave1",
-				checkKey: "wave1:unit-tests",
-				title: "Wave 1 · 项目单测与验收命令",
+				checkKey: "wave1:syntax-static-markup",
+				title: "Wave 1 · 语法与静态结构检查",
 				status: "running",
-				command: "npm",
-				args: ["test"],
 				cwdLabel: "staging-verify",
-				summary: "正在执行 npm test ...",
 				findingIds: [],
-				startedAt: new Date(testsStartMs).toISOString(),
+				summary: "正在校验修改文件中的 JS/JSON/HTML/SVG 结构...",
+				startedAt: new Date(syntaxStartMs).toISOString(),
 			});
-			const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-			const testRes = await runSandboxedProcess(npmCmd, ["test"], {
-				mode: "low-integrity",
-				workingDir: verifyDir,
-				networkGuard: "node-and-proxy-deny",
-				timeoutMs: 30_000,
-				signal: params.signal,
-			});
-			const excerpt = `${testRes.stdout ?? ""}\n${testRes.stderr ?? ""}`.trim().slice(0, 800);
-			let status: RedBlueCheckStatus;
-			if (testRes.aborted || params.signal.aborted) {
-				status = "cancelled";
-			} else if (testRes.timedOut) {
-				status = "timed_out";
-				const cmdRef: CommandEvidenceRef = {
-					kind: "command",
-					checkRunId: testsCheckRunId,
-					command: "npm",
-					args: ["test"],
-					cwdLabel: "staging-verify",
-					exitCode: testRes.exitCode,
-					timedOut: true,
-					excerpt: excerpt || "npm test timed out",
-				};
-				const saved = materializeCandidate({
-					wave: 1,
-					source: "wave1",
-					severity: "P0",
-					ruleId: "wave1-test-timeout",
-					filePath: existingFilesByLower.get("package.json") ?? orderedTestFiles[0] ?? ".rts-campaign.json",
-					lineStart: 1,
-					summary: "项目 npm test 执行超时",
-					evidence: cmdRef.excerpt,
-					verifierCmd: "npm test",
-					checkRunId: testsCheckRunId,
-					verdict: "confirmed",
-					evidenceRefs: [cmdRef],
-				});
-				if (saved) testFindingIds.push(saved.findingId);
-			} else if (testRes.exitCode !== 0) {
-				status = "failed";
-				wave1TestsExecuted = true;
-				const cmdRef: CommandEvidenceRef = {
-					kind: "command",
-					checkRunId: testsCheckRunId,
-					command: "npm",
-					args: ["test"],
-					cwdLabel: "staging-verify",
-					exitCode: testRes.exitCode,
-					excerpt: excerpt || "npm test failed",
-				};
-				const saved = materializeCandidate({
-					wave: 1,
-					source: "wave1",
-					severity: "P0",
-					ruleId: "wave1-npm-test-failed",
-					filePath: existingFilesByLower.get("package.json") ?? orderedTestFiles[0] ?? ".rts-campaign.json",
-					lineStart: 1,
-					summary: "项目 npm test 测试未通过",
-					evidence: cmdRef.excerpt,
-					verifierCmd: "npm test",
-					checkRunId: testsCheckRunId,
-					verdict: "confirmed",
-					evidenceRefs: [cmdRef],
-				});
-				if (saved) testFindingIds.push(saved.findingId);
-			} else {
-				status = "passed";
-				wave1TestsExecuted = true;
-				wave1TestsPassed = true;
+
+			const syntaxCandidates: CandidateFinding[] = [];
+			const testFiles: string[] = [];
+			const jsCheckTargets: Array<{ relPath: string; fullPath: string }> = [];
+			let checkedStructuredTargets = 0;
+			let syntaxTimedOut = false;
+
+			for (const relPath of auditFiles) {
+				if (params.signal.aborted) break;
+				if (relPath === ".rts-campaign.json" || BINARY_OR_LOCK_FILES.has(relPath)) continue;
+				const ext = extname(relPath).toLowerCase();
+				if (BINARY_EXTENSIONS.has(ext)) continue;
+
+				const fullPath = join(verifyDir, relPath);
+				const content = readSmallTextFile(fullPath);
+
+				if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
+					jsCheckTargets.push({ relPath, fullPath });
+					checkedStructuredTargets += 1;
+					if (/(?:^|\/)[^/]+\.(?:test|spec)\.(?:m|c)?js$/i.test(relPath)) {
+						testFiles.push(relPath);
+					}
+				} else if (ext === ".json" && content !== undefined) {
+					checkedStructuredTargets += 1;
+					try {
+						JSON.parse(content);
+					} catch (err) {
+						syntaxCandidates.push({
+							wave: 1,
+							source: "wave1",
+							severity: "P0",
+							ruleId: "wave1-json-syntax",
+							filePath: relPath,
+							lineStart: 1,
+							lineEnd: 1,
+							summary: `JSON 语法无效: ${relPath}`,
+							evidence: err instanceof Error ? err.message : String(err),
+							checkRunId: syntaxCheckRunId,
+							verdict: "confirmed",
+							evidenceRefs: [
+								buildCodeQuoteFromContent(content, relPath, revision, 1, 1),
+								{ kind: "rule", ruleId: "wave1-json-syntax", confidence: "deterministic" },
+							],
+						});
+					}
+				} else if ((ext === ".html" || ext === ".htm" || ext === ".svg") && content !== undefined) {
+					checkedStructuredTargets += 1;
+					const htmlIssues = verifyHtmlSvgContent(relPath, content, goal);
+					for (const issue of htmlIssues) {
+						syntaxCandidates.push({
+							wave: 1,
+							source: "wave1",
+							severity: issue.severity,
+							ruleId: issue.ruleId,
+							filePath: relPath,
+							lineStart: issue.lineStart,
+							lineEnd: issue.lineStart,
+							summary: issue.summary,
+							evidence: issue.evidence,
+							verifierCmd: issue.verifierCmd,
+							checkRunId: syntaxCheckRunId,
+							verdict: issue.severity === "P2" ? "advisory" : "confirmed",
+							evidenceRefs: [
+								buildCodeQuoteFromContent(
+									content,
+									relPath,
+									revision,
+									issue.lineStart ?? 1,
+									issue.lineStart ?? 1,
+								),
+								{ kind: "rule", ruleId: issue.ruleId, confidence: "deterministic" },
+							],
+						});
+					}
+				}
 			}
+
+			if (!params.signal.aborted && jsCheckTargets.length > 0) {
+				const extraEnv = nodeExecExtraEnv();
+				const jsChecks = await runWithConcurrency(jsCheckTargets, 4, async (target) => {
+					const ext = extname(target.relPath);
+					const key =
+						ext === ".mjs" || ext === ".cjs"
+							? ext + verificationDigest(verifyDir, [target.relPath], params.signal)
+							: undefined;
+					if (key && this.parsedModules.has(key)) return { target, check: undefined };
+					const check = await runSandboxedProcess(process.execPath, ["--check", target.fullPath], {
+						mode: "low-integrity",
+						workingDir: verifyDir,
+						networkGuard: "node-and-proxy-deny",
+						timeoutMs: 15_000,
+						signal: params.signal,
+						...(extraEnv ? { extraEnv } : {}),
+					});
+					if (key && check.exitCode === 0 && !check.aborted && !check.timedOut) {
+						if (this.parsedModules.size >= 1024)
+							this.parsedModules.delete(this.parsedModules.values().next().value!);
+						this.parsedModules.add(key);
+					}
+					return { target, check };
+				});
+				for (const { target, check } of jsChecks) {
+					if (!check) continue;
+					if (check.timedOut) syntaxTimedOut = true;
+					if (check.aborted || params.signal.aborted) continue;
+					if (check.exitCode !== 0 || check.timedOut) {
+						const excerpt = (check.stderr || check.stdout || "node --check failed").trim().slice(0, 600);
+						const cmdRef: CommandEvidenceRef = {
+							kind: "command",
+							checkRunId: syntaxCheckRunId,
+							command: "node",
+							args: ["--check", target.relPath],
+							cwdLabel: "staging-verify",
+							exitCode: check.exitCode,
+							timedOut: check.timedOut,
+							cancelled: check.aborted,
+							excerpt,
+						};
+						const content = readSmallTextFile(target.fullPath) ?? "";
+						syntaxCandidates.push({
+							wave: 1,
+							source: "wave1",
+							severity: "P0",
+							ruleId: "wave1-js-syntax",
+							filePath: target.relPath,
+							lineStart: 1,
+							lineEnd: 1,
+							summary: `JS 模块/语法校验失败 (${target.relPath})`,
+							evidence: excerpt,
+							verifierCmd: `node --check ${target.relPath}`,
+							checkRunId: syntaxCheckRunId,
+							verdict: "confirmed",
+							evidenceRefs: [
+								cmdRef,
+								...(content ? [buildCodeQuoteFromContent(content, target.relPath, revision, 1, 1)] : []),
+							],
+						});
+					}
+				}
+			}
+
+			const syntaxFindingIds: string[] = [];
+			for (const c of syntaxCandidates) {
+				const saved = materializeCandidate(c);
+				if (saved) syntaxFindingIds.push(saved.findingId);
+			}
+			const syntaxStatus: RedBlueCheckStatus = params.signal.aborted
+				? "cancelled"
+				: syntaxTimedOut
+					? "timed_out"
+					: syntaxFindingIds.length > 0
+						? "failed"
+						: checkedStructuredTargets === 0
+							? "not_applicable"
+							: "passed";
+			const wave1SyntaxComplete =
+				syntaxStatus === "passed" || syntaxStatus === "failed" || syntaxStatus === "not_applicable";
 			emitCheckRun({
-				checkRunId: testsCheckRunId,
+				checkRunId: syntaxCheckRunId,
 				conversationId,
 				reviewRunId,
 				round,
 				revision,
 				source: "wave1",
-				checkKey: "wave1:unit-tests",
-				title: "Wave 1 · 项目单测与验收命令",
-				status,
-				command: "npm",
-				args: ["test"],
+				checkKey: "wave1:syntax-static-markup",
+				title: "Wave 1 · 语法与静态结构检查",
+				status: syntaxStatus,
+				...(jsCheckTargets.length > 0
+					? { command: "node", args: ["--check", `<${jsCheckTargets.length} files>`] }
+					: {}),
 				cwdLabel: "staging-verify",
-				exitCode: testRes.exitCode,
-				durationMs: testRes.durationMs,
+				exitCode: syntaxStatus === "passed" ? 0 : syntaxFindingIds.length > 0 ? 1 : null,
+				durationMs: Date.now() - syntaxStartMs,
 				summary:
-					status === "passed"
-						? "npm test 执行通过"
-						: status === "cancelled"
-							? "npm test 已中止"
-							: status === "timed_out"
-								? "npm test 执行超时"
-								: `npm test 执行失败 (exit=${testRes.exitCode ?? "null"})`,
-				outputExcerpt: excerpt,
-				findingIds: testFindingIds,
-				startedAt: new Date(testsStartMs).toISOString(),
+					syntaxStatus === "cancelled"
+						? "语法检查已中止"
+						: syntaxStatus === "timed_out"
+							? "语法检查超时"
+							: syntaxStatus === "not_applicable"
+								? "本次变更不含 JS/JSON/HTML/SVG 校验目标"
+								: syntaxFindingIds.length > 0
+									? `发现 ${syntaxFindingIds.length} 项语法或静态结构错误`
+									: `已通过 ${checkedStructuredTargets} 个目标文件的语法与结构校验`,
+				findingIds: syntaxFindingIds,
+				startedAt: new Date(syntaxStartMs).toISOString(),
 				completedAt: new Date().toISOString(),
 			});
-			if (status === "passed") {
-				emitArenaMessage({
-					reviewRunId,
-					...(params.turnId ? { turnId: params.turnId } : {}),
-					side: "red",
-					phase: "progress",
-					source: "wave1",
+
+			// =========================================================================
+			// Wave 1B: Deterministic Unit & Integration Tests (streamed immediately)
+			// =========================================================================
+			const touchedSectorIds = new Set(
+				[...auditFiles.filter((f) => f !== ".rts-campaign.json"), ...deletedFiles].map((relPath) =>
+					resolveOwningSector(relPath, sectors),
+				),
+			);
+			const touchedWriteRoots = sectors.filter((s) => touchedSectorIds.has(s.sectorId)).map((s) => s.writeRoots);
+			const testFileSet = new Set(testFiles);
+			for (const relPath of allFiles) {
+				if (testFileSet.has(relPath)) continue;
+				if (!/(?:^|\/)[^/]+\.(?:test|spec)\.(?:m|c)?js$/i.test(relPath)) continue;
+				if (!isMounted || touchedWriteRoots.some((roots) => isPathWithinRoots(relPath, roots))) {
+					testFileSet.add(relPath);
+				}
+			}
+			const orderedTestFiles = [...testFileSet].sort((a, b) => a.localeCompare(b));
+
+			const pkgRel = existingFilesByLower.get("package.json");
+			const shouldCheckPkgTest = !isMounted || auditFiles.length > 0 || deletedFiles.length > 0;
+			let packageHasTestScript = false;
+			if (pkgRel && shouldCheckPkgTest) {
+				const pkgContent = readSmallTextFile(join(verifyDir, pkgRel));
+				if (pkgContent !== undefined) {
+					try {
+						const parsed = JSON.parse(pkgContent) as Record<string, unknown>;
+						if (parsed.scripts && typeof parsed.scripts === "object") {
+							const testCmd = (parsed.scripts as Record<string, unknown>).test;
+							if (typeof testCmd === "string" && testCmd.trim() && !/no test specified/i.test(testCmd)) {
+								packageHasTestScript = true;
+							}
+						}
+					} catch {
+						// Invalid package.json syntax already captured in Wave 1A.
+					}
+				}
+			}
+
+			const testsCheckRunId = `chk_${randomUUID().slice(0, 10)}`;
+			const testsStartMs = Date.now();
+			let wave1TestsExecuted = false;
+			let wave1TestsPassed = false;
+			const testFindingIds: string[] = [];
+
+			if (params.signal.aborted) {
+				emitCheckRun({
 					checkRunId: testsCheckRunId,
+					conversationId,
+					reviewRunId,
 					round,
 					revision,
-					verdict: "passed",
-					text: "Wave 1 单元测试 (npm test) 已实测通过。",
-					evidenceRefs: [
-						{
-							kind: "command",
-							checkRunId: testsCheckRunId,
-							command: "npm",
-							args: ["test"],
-							cwdLabel: "staging-verify",
-							exitCode: 0,
-							excerpt: excerpt.slice(0, 260) || "exitCode=0",
-						},
-					],
+					source: "wave1",
+					checkKey: "wave1:unit-tests",
+					title: "Wave 1 · 项目单测与验收命令",
+					status: "cancelled",
+					cwdLabel: "staging-verify",
+					summary: "任务已取消，跳过单元测试",
+					findingIds: [],
+					startedAt: new Date(testsStartMs).toISOString(),
+					completedAt: new Date().toISOString(),
 				});
-			}
-		} else if (orderedTestFiles.length > 0) {
-			checkRunIdsBySource.wave1 = testsCheckRunId;
-			emitCheckRun({
-				checkRunId: testsCheckRunId,
-				conversationId,
-				reviewRunId,
-				round,
-				revision,
-				source: "wave1",
-				checkKey: "wave1:unit-tests",
-				title: "Wave 1 · 项目单测与验收命令",
-				status: "running",
-				command: "node",
-				args: ["--test", ...orderedTestFiles],
-				cwdLabel: "staging-verify",
-				summary: `正在执行 ${orderedTestFiles.length} 个 Node 测试文件...`,
-				findingIds: [],
-				startedAt: new Date(testsStartMs).toISOString(),
-			});
-			const extraEnv = nodeExecExtraEnv();
-			const testResults = await runWithConcurrency(orderedTestFiles, 4, async (testFile) => ({
-				testFile,
-				testRes: await runSandboxedProcess(process.execPath, ["--test", testFile], {
+			} else if (packageHasTestScript) {
+				checkRunIdsBySource.wave1 = testsCheckRunId;
+				emitCheckRun({
+					checkRunId: testsCheckRunId,
+					conversationId,
+					reviewRunId,
+					round,
+					revision,
+					source: "wave1",
+					checkKey: "wave1:unit-tests",
+					title: "Wave 1 · 项目单测与验收命令",
+					status: "running",
+					command: "npm",
+					args: ["test"],
+					cwdLabel: "staging-verify",
+					summary: "正在执行 npm test ...",
+					findingIds: [],
+					startedAt: new Date(testsStartMs).toISOString(),
+				});
+				const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+				const testRes = await runSandboxedProcess(npmCmd, ["test"], {
 					mode: "low-integrity",
 					workingDir: verifyDir,
 					networkGuard: "node-and-proxy-deny",
 					timeoutMs: 30_000,
 					signal: params.signal,
-					...(extraEnv ? { extraEnv } : {}),
-				}),
-			}));
-
-			let anyCancelled: boolean = params.signal.aborted;
-			let anyTimedOut = false;
-			let anyFailed = false;
-			const excerptParts: string[] = [];
-			for (const { testFile, testRes } of testResults) {
-				const excerpt = `${testRes.stdout ?? ""}\n${testRes.stderr ?? ""}`.trim().slice(0, 400);
-				if (excerpt) excerptParts.push(`[${testFile}]\n${excerpt}`);
-				if (testRes.aborted) {
-					anyCancelled = true;
-					continue;
-				}
-				if (testRes.timedOut) {
-					anyTimedOut = true;
+				});
+				const excerpt = `${testRes.stdout ?? ""}\n${testRes.stderr ?? ""}`.trim().slice(0, 800);
+				let status: RedBlueCheckStatus;
+				if (testRes.aborted || params.signal.aborted) {
+					status = "cancelled";
+				} else if (testRes.timedOut) {
+					status = "timed_out";
 					const cmdRef: CommandEvidenceRef = {
 						kind: "command",
 						checkRunId: testsCheckRunId,
-						command: "node",
-						args: ["--test", testFile],
+						command: "npm",
+						args: ["test"],
 						cwdLabel: "staging-verify",
 						exitCode: testRes.exitCode,
 						timedOut: true,
-						excerpt: excerpt || `node --test ${testFile} timed out`,
+						excerpt: excerpt || "npm test timed out",
 					};
 					const saved = materializeCandidate({
 						wave: 1,
 						source: "wave1",
 						severity: "P0",
 						ruleId: "wave1-test-timeout",
-						filePath: testFile,
+						filePath: existingFilesByLower.get("package.json") ?? orderedTestFiles[0] ?? ".rts-campaign.json",
 						lineStart: 1,
-						summary: `测试执行超时 (${testFile})`,
+						summary: "项目 npm test 执行超时",
 						evidence: cmdRef.excerpt,
-						verifierCmd: `node --test ${testFile}`,
+						verifierCmd: "npm test",
 						checkRunId: testsCheckRunId,
 						verdict: "confirmed",
 						evidenceRefs: [cmdRef],
 					});
 					if (saved) testFindingIds.push(saved.findingId);
 				} else if (testRes.exitCode !== 0) {
-					anyFailed = true;
+					status = "failed";
+					wave1TestsExecuted = true;
 					const cmdRef: CommandEvidenceRef = {
 						kind: "command",
 						checkRunId: testsCheckRunId,
-						command: "node",
-						args: ["--test", testFile],
+						command: "npm",
+						args: ["test"],
 						cwdLabel: "staging-verify",
 						exitCode: testRes.exitCode,
-						excerpt: excerpt || `node --test ${testFile} failed`,
+						excerpt: excerpt || "npm test failed",
 					};
 					const saved = materializeCandidate({
 						wave: 1,
 						source: "wave1",
 						severity: "P0",
-						ruleId: "wave1-node-test-failed",
-						filePath: testFile,
+						ruleId: "wave1-npm-test-failed",
+						filePath: existingFilesByLower.get("package.json") ?? orderedTestFiles[0] ?? ".rts-campaign.json",
 						lineStart: 1,
-						summary: `测试用例失败 (${testFile})`,
+						summary: "项目 npm test 测试未通过",
 						evidence: cmdRef.excerpt,
-						verifierCmd: `node --test ${testFile}`,
+						verifierCmd: "npm test",
 						checkRunId: testsCheckRunId,
 						verdict: "confirmed",
 						evidenceRefs: [cmdRef],
 					});
 					if (saved) testFindingIds.push(saved.findingId);
+				} else {
+					wave1TestsExecuted = hasPassingTestCases(testRes.stdout + "\n" + testRes.stderr);
+					wave1TestsPassed = wave1TestsExecuted;
+					status = wave1TestsExecuted ? "passed" : "not_applicable";
 				}
-			}
-
-			const status: RedBlueCheckStatus = anyCancelled
-				? "cancelled"
-				: anyTimedOut
-					? "timed_out"
-					: anyFailed
-						? "failed"
-						: "passed";
-			if (status === "passed" || status === "failed") {
-				wave1TestsExecuted = true;
-				wave1TestsPassed = status === "passed";
-			}
-			const combinedExcerpt = excerptParts.join("\n\n").slice(0, 800);
-			emitCheckRun({
-				checkRunId: testsCheckRunId,
-				conversationId,
-				reviewRunId,
-				round,
-				revision,
-				source: "wave1",
-				checkKey: "wave1:unit-tests",
-				title: "Wave 1 · 项目单测与验收命令",
-				status,
-				command: "node",
-				args: ["--test", ...orderedTestFiles],
-				cwdLabel: "staging-verify",
-				exitCode: status === "passed" ? 0 : status === "failed" ? 1 : null,
-				durationMs: Date.now() - testsStartMs,
-				summary:
-					status === "passed"
-						? `已执行 ${orderedTestFiles.length} 个测试文件并全部通过`
-						: status === "cancelled"
-							? "单元测试已中止"
-							: status === "timed_out"
-								? "部分单元测试执行超时"
-								: `有 ${testFindingIds.length} 个测试文件未通过`,
-				outputExcerpt: combinedExcerpt,
-				findingIds: testFindingIds,
-				startedAt: new Date(testsStartMs).toISOString(),
-				completedAt: new Date().toISOString(),
-			});
-			if (status === "passed") {
-				emitArenaMessage({
-					reviewRunId,
-					...(params.turnId ? { turnId: params.turnId } : {}),
-					side: "red",
-					phase: "progress",
-					source: "wave1",
+				emitCheckRun({
 					checkRunId: testsCheckRunId,
+					conversationId,
+					reviewRunId,
 					round,
 					revision,
-					verdict: "passed",
-					text: `Wave 1 已运行 ${orderedTestFiles.length} 个测试文件并全部通过。`,
-					evidenceRefs: [
-						{
+					source: "wave1",
+					checkKey: "wave1:unit-tests",
+					title: "Wave 1 · 项目单测与验收命令",
+					status,
+					command: "npm",
+					args: ["test"],
+					cwdLabel: "staging-verify",
+					exitCode: testRes.exitCode,
+					durationMs: testRes.durationMs,
+					summary:
+						status === "passed"
+							? "npm test 执行通过"
+							: status === "not_applicable"
+								? "命令已结束，未发现实际通过的测试用例"
+								: status === "cancelled"
+									? "npm test 已中止"
+									: status === "timed_out"
+										? "npm test 执行超时"
+										: `npm test 执行失败 (exit=${testRes.exitCode ?? "null"})`,
+					outputExcerpt: excerpt,
+					findingIds: testFindingIds,
+					startedAt: new Date(testsStartMs).toISOString(),
+					completedAt: new Date().toISOString(),
+				});
+				if (status === "passed") {
+					emitArenaMessage({
+						reviewRunId,
+						...(params.turnId ? { turnId: params.turnId } : {}),
+						side: "red",
+						phase: "progress",
+						source: "wave1",
+						checkRunId: testsCheckRunId,
+						round,
+						revision,
+						verdict: "passed",
+						text: "Wave 1 单元测试 (npm test) 已实测通过。",
+						evidenceRefs: [
+							{
+								kind: "command",
+								checkRunId: testsCheckRunId,
+								command: "npm",
+								args: ["test"],
+								cwdLabel: "staging-verify",
+								exitCode: 0,
+								excerpt: excerpt.slice(0, 260) || "exitCode=0",
+							},
+						],
+					});
+				}
+			} else if (orderedTestFiles.length > 0) {
+				checkRunIdsBySource.wave1 = testsCheckRunId;
+				emitCheckRun({
+					checkRunId: testsCheckRunId,
+					conversationId,
+					reviewRunId,
+					round,
+					revision,
+					source: "wave1",
+					checkKey: "wave1:unit-tests",
+					title: "Wave 1 · 项目单测与验收命令",
+					status: "running",
+					command: "node",
+					args: ["--test", ...orderedTestFiles],
+					cwdLabel: "staging-verify",
+					summary: `正在执行 ${orderedTestFiles.length} 个 Node 测试文件...`,
+					findingIds: [],
+					startedAt: new Date(testsStartMs).toISOString(),
+				});
+				const extraEnv = nodeExecExtraEnv();
+				const testResults = await runWithConcurrency(orderedTestFiles, 4, async (testFile) => ({
+					testFile,
+					testRes: await runSandboxedProcess(process.execPath, ["--test", testFile], {
+						mode: "low-integrity",
+						workingDir: verifyDir,
+						networkGuard: "node-and-proxy-deny",
+						timeoutMs: 30_000,
+						signal: params.signal,
+						...(extraEnv ? { extraEnv } : {}),
+					}),
+				}));
+
+				let anyCancelled: boolean = params.signal.aborted;
+				let anyTimedOut = false;
+				let anyFailed = false;
+				let anyPassed = false;
+				const excerptParts: string[] = [];
+				for (const { testFile, testRes } of testResults) {
+					if (testRes.exitCode === 0 && hasPassingTestCases(testRes.stdout + "\n" + testRes.stderr))
+						anyPassed = true;
+					const excerpt = `${testRes.stdout ?? ""}\n${testRes.stderr ?? ""}`.trim().slice(0, 400);
+					if (excerpt) excerptParts.push(`[${testFile}]\n${excerpt}`);
+					if (testRes.aborted) {
+						anyCancelled = true;
+						continue;
+					}
+					if (testRes.timedOut) {
+						anyTimedOut = true;
+						const cmdRef: CommandEvidenceRef = {
 							kind: "command",
 							checkRunId: testsCheckRunId,
 							command: "node",
-							args: ["--test", ...orderedTestFiles],
+							args: ["--test", testFile],
 							cwdLabel: "staging-verify",
-							exitCode: 0,
-							excerpt: combinedExcerpt.slice(0, 260) || "All tests passed",
-						},
-					],
+							exitCode: testRes.exitCode,
+							timedOut: true,
+							excerpt: excerpt || `node --test ${testFile} timed out`,
+						};
+						const saved = materializeCandidate({
+							wave: 1,
+							source: "wave1",
+							severity: "P0",
+							ruleId: "wave1-test-timeout",
+							filePath: testFile,
+							lineStart: 1,
+							summary: `测试执行超时 (${testFile})`,
+							evidence: cmdRef.excerpt,
+							verifierCmd: `node --test ${testFile}`,
+							checkRunId: testsCheckRunId,
+							verdict: "confirmed",
+							evidenceRefs: [cmdRef],
+						});
+						if (saved) testFindingIds.push(saved.findingId);
+					} else if (testRes.exitCode !== 0) {
+						anyFailed = true;
+						const cmdRef: CommandEvidenceRef = {
+							kind: "command",
+							checkRunId: testsCheckRunId,
+							command: "node",
+							args: ["--test", testFile],
+							cwdLabel: "staging-verify",
+							exitCode: testRes.exitCode,
+							excerpt: excerpt || `node --test ${testFile} failed`,
+						};
+						const saved = materializeCandidate({
+							wave: 1,
+							source: "wave1",
+							severity: "P0",
+							ruleId: "wave1-node-test-failed",
+							filePath: testFile,
+							lineStart: 1,
+							summary: `测试用例失败 (${testFile})`,
+							evidence: cmdRef.excerpt,
+							verifierCmd: `node --test ${testFile}`,
+							checkRunId: testsCheckRunId,
+							verdict: "confirmed",
+							evidenceRefs: [cmdRef],
+						});
+						if (saved) testFindingIds.push(saved.findingId);
+					}
+				}
+
+				const status: RedBlueCheckStatus = anyCancelled
+					? "cancelled"
+					: anyTimedOut
+						? "timed_out"
+						: anyFailed
+							? "failed"
+							: anyPassed
+								? "passed"
+								: "not_applicable";
+				if (status === "passed" || status === "failed") {
+					wave1TestsExecuted = true;
+					wave1TestsPassed = status === "passed";
+				}
+				const combinedExcerpt = excerptParts.join("\n\n").slice(0, 800);
+				emitCheckRun({
+					checkRunId: testsCheckRunId,
+					conversationId,
+					reviewRunId,
+					round,
+					revision,
+					source: "wave1",
+					checkKey: "wave1:unit-tests",
+					title: "Wave 1 · 项目单测与验收命令",
+					status,
+					command: "node",
+					args: ["--test", ...orderedTestFiles],
+					cwdLabel: "staging-verify",
+					exitCode: status === "passed" ? 0 : status === "failed" ? 1 : null,
+					durationMs: Date.now() - testsStartMs,
+					summary:
+						status === "passed"
+							? `已执行 ${orderedTestFiles.length} 个测试文件并全部通过`
+							: status === "cancelled"
+								? "单元测试已中止"
+								: status === "timed_out"
+									? "部分单元测试执行超时"
+									: `有 ${testFindingIds.length} 个测试文件未通过`,
+					outputExcerpt: combinedExcerpt,
+					findingIds: testFindingIds,
+					startedAt: new Date(testsStartMs).toISOString(),
+					completedAt: new Date().toISOString(),
+				});
+				if (status === "passed") {
+					emitArenaMessage({
+						reviewRunId,
+						...(params.turnId ? { turnId: params.turnId } : {}),
+						side: "red",
+						phase: "progress",
+						source: "wave1",
+						checkRunId: testsCheckRunId,
+						round,
+						revision,
+						verdict: "passed",
+						text: `Wave 1 已运行 ${orderedTestFiles.length} 个测试文件并全部通过。`,
+						evidenceRefs: [
+							{
+								kind: "command",
+								checkRunId: testsCheckRunId,
+								command: "node",
+								args: ["--test", ...orderedTestFiles],
+								cwdLabel: "staging-verify",
+								exitCode: 0,
+								excerpt: combinedExcerpt.slice(0, 260) || "All tests passed",
+							},
+						],
+					});
+				}
+			} else {
+				emitCheckRun({
+					checkRunId: testsCheckRunId,
+					conversationId,
+					reviewRunId,
+					round,
+					revision,
+					source: "wave1",
+					checkKey: "wave1:unit-tests",
+					title: "Wave 1 · 项目单测与验收命令",
+					status: "not_applicable",
+					cwdLabel: "staging-verify",
+					summary: "未发现可执行的 npm test 或 *.test.* 文件（已标为不适用）",
+					findingIds: [],
+					startedAt: new Date(testsStartMs).toISOString(),
+					completedAt: new Date().toISOString(),
 				});
 			}
-		} else {
+
+			// =========================================================================
+			// Wave 2A & Wave 3 Static Scans (streamed before Wave 2B LLM)
+			// =========================================================================
+			const wave2aCheckRunId = `chk_${randomUUID().slice(0, 10)}`;
+			checkRunIdsBySource.wave2a = wave2aCheckRunId;
+			const wave2aStartMs = Date.now();
 			emitCheckRun({
-				checkRunId: testsCheckRunId,
+				checkRunId: wave2aCheckRunId,
 				conversationId,
 				reviewRunId,
 				round,
 				revision,
-				source: "wave1",
-				checkKey: "wave1:unit-tests",
-				title: "Wave 1 · 项目单测与验收命令",
-				status: "not_applicable",
+				source: "wave2a",
+				checkKey: "wave2a:security-rules",
+				title: "Wave 2A · 安全与注入静态规则",
+				status: "running",
 				cwdLabel: "staging-verify",
-				summary: "未发现可执行的 npm test 或 *.test.* 文件（已标为不适用）",
+				summary: "正在扫描密钥泄漏、命令注入、eval 与 XSS 风险...",
 				findingIds: [],
-				startedAt: new Date(testsStartMs).toISOString(),
+				startedAt: new Date(wave2aStartMs).toISOString(),
+			});
+
+			const wave3CheckRunId = `chk_${randomUUID().slice(0, 10)}`;
+			checkRunIdsBySource.wave3 = wave3CheckRunId;
+			const wave3StartMs = Date.now();
+			emitCheckRun({
+				checkRunId: wave3CheckRunId,
+				conversationId,
+				reviewRunId,
+				round,
+				revision,
+				source: "wave3",
+				checkKey: "wave3:advisory-compliance",
+				title: "Wave 3 · 规范与占位符检查",
+				status: "running",
+				cwdLabel: "staging-verify",
+				summary: "正在检查规范与占位符…",
+				findingIds: [],
+				startedAt: new Date(wave3StartMs).toISOString(),
+			});
+
+			const wave2aFindingIds: string[] = [];
+			const wave3FindingIds: string[] = [];
+			let scannedTextFiles = 0;
+			let hasDisclosureDoc = false;
+			let hasAiDisclosureText = false;
+			let firstDisclosureDocPath = "";
+			let firstDisclosureDocContent = "";
+
+			for (const relPath of auditFiles) {
+				if (params.signal.aborted) break;
+				if (relPath === ".rts-campaign.json" || BINARY_OR_LOCK_FILES.has(relPath)) continue;
+				const ext = extname(relPath).toLowerCase();
+				if (BINARY_EXTENSIONS.has(ext)) continue;
+				const content = readSmallTextFile(join(verifyDir, relPath));
+				if (content === undefined) continue;
+				scannedTextFiles += 1;
+
+				for (const f of scanStaticRules(relPath, content, 2, revision)) {
+					const saved = materializeCandidate({ wave: 2, source: "wave2a", checkRunId: wave2aCheckRunId, ...f });
+					if (saved) wave2aFindingIds.push(saved.findingId);
+				}
+				for (const f of scanStaticRules(relPath, content, 3, revision, params.enableForbiddenIp)) {
+					const saved = materializeCandidate({ wave: 3, source: "wave3", checkRunId: wave3CheckRunId, ...f });
+					if (saved) wave3FindingIds.push(saved.findingId);
+				}
+
+				if (ext === ".html" || ext === ".htm" || relPath.toLowerCase() === "readme.md") {
+					hasDisclosureDoc = true;
+					if (!firstDisclosureDocPath) {
+						firstDisclosureDocPath = relPath;
+						firstDisclosureDocContent = content;
+					}
+					if (
+						/\bAI\b|AI[\s-]*(?:generated|assisted|创作|生成)|人工智能|智能生成|Generated by|RTS-Agent/i.test(
+							content,
+						)
+					) {
+						hasAiDisclosureText = true;
+					}
+				}
+			}
+
+			const wave2aStatus: RedBlueCheckStatus = params.signal.aborted
+				? "cancelled"
+				: wave2aFindingIds.length > 0
+					? "failed"
+					: scannedTextFiles === 0
+						? "not_applicable"
+						: "passed";
+			const wave2aComplete =
+				wave2aStatus === "passed" || wave2aStatus === "failed" || wave2aStatus === "not_applicable";
+			emitCheckRun({
+				checkRunId: wave2aCheckRunId,
+				conversationId,
+				reviewRunId,
+				round,
+				revision,
+				source: "wave2a",
+				checkKey: "wave2a:security-rules",
+				title: "Wave 2A · 安全与注入静态规则",
+				status: wave2aStatus,
+				cwdLabel: "staging-verify",
+				durationMs: Date.now() - wave2aStartMs,
+				summary:
+					wave2aStatus === "cancelled"
+						? "静态安全扫描已中止"
+						: wave2aStatus === "not_applicable"
+							? "本次无文本代码文件可扫描"
+							: wave2aFindingIds.length > 0
+								? `发现 ${wave2aFindingIds.length} 项安全静态规则命中`
+								: `已扫描 ${scannedTextFiles} 个文件，未发现已知安全规则命中`,
+				findingIds: wave2aFindingIds,
+				startedAt: new Date(wave2aStartMs).toISOString(),
 				completedAt: new Date().toISOString(),
 			});
-		}
 
-		// =========================================================================
-		// Wave 2A & Wave 3 Static Scans (streamed before Wave 2B LLM)
-		// =========================================================================
-		const wave2aCheckRunId = `chk_${randomUUID().slice(0, 10)}`;
-		checkRunIdsBySource.wave2a = wave2aCheckRunId;
-		const wave2aStartMs = Date.now();
-		emitCheckRun({
-			checkRunId: wave2aCheckRunId,
-			conversationId,
-			reviewRunId,
-			round,
-			revision,
-			source: "wave2a",
-			checkKey: "wave2a:security-rules",
-			title: "Wave 2A · 安全与注入静态规则",
-			status: "running",
-			cwdLabel: "staging-verify",
-			summary: "正在扫描密钥泄漏、命令注入、eval 与 XSS 风险...",
-			findingIds: [],
-			startedAt: new Date(wave2aStartMs).toISOString(),
-		});
-
-		const wave3CheckRunId = `chk_${randomUUID().slice(0, 10)}`;
-		checkRunIdsBySource.wave3 = wave3CheckRunId;
-		const wave3StartMs = Date.now();
-		emitCheckRun({
-			checkRunId: wave3CheckRunId,
-			conversationId,
-			reviewRunId,
-			round,
-			revision,
-			source: "wave3",
-			checkKey: "wave3:advisory-compliance",
-			title: "Wave 3 · 规范与占位符检查",
-			status: "running",
-			cwdLabel: "staging-verify",
-			summary: "正在检查规范与占位符…",
-			findingIds: [],
-			startedAt: new Date(wave3StartMs).toISOString(),
-		});
-
-		const wave2aFindingIds: string[] = [];
-		const wave3FindingIds: string[] = [];
-		let scannedTextFiles = 0;
-		let hasDisclosureDoc = false;
-		let hasAiDisclosureText = false;
-		let firstDisclosureDocPath = "";
-		let firstDisclosureDocContent = "";
-
-		for (const relPath of auditFiles) {
-			if (params.signal.aborted) break;
-			if (relPath === ".rts-campaign.json" || BINARY_OR_LOCK_FILES.has(relPath)) continue;
-			const ext = extname(relPath).toLowerCase();
-			if (BINARY_EXTENSIONS.has(ext)) continue;
-			const content = readSmallTextFile(join(verifyDir, relPath));
-			if (content === undefined) continue;
-			scannedTextFiles += 1;
-
-			for (const f of scanStaticRules(relPath, content, 2, revision)) {
-				const saved = materializeCandidate({ wave: 2, source: "wave2a", checkRunId: wave2aCheckRunId, ...f });
-				if (saved) wave2aFindingIds.push(saved.findingId);
-			}
-			for (const f of scanStaticRules(relPath, content, 3, revision)) {
-				const saved = materializeCandidate({ wave: 3, source: "wave3", checkRunId: wave3CheckRunId, ...f });
+			if (
+				params.includeOptimizations &&
+				!params.signal.aborted &&
+				hasDisclosureDoc &&
+				!hasAiDisclosureText &&
+				firstDisclosureDocPath
+			) {
+				const saved = materializeCandidate({
+					wave: 3,
+					source: "wave3",
+					severity: "P2",
+					ruleId: "wave3-ai-disclosure",
+					filePath: firstDisclosureDocPath,
+					lineStart: 1,
+					lineEnd: 1,
+					summary: `建议在交付文档补充 AI 生成声明 (${firstDisclosureDocPath})`,
+					evidence: "交付建议标注 AI 辅助生成说明。",
+					checkRunId: wave3CheckRunId,
+					verdict: "advisory",
+					evidenceRefs: [
+						buildCodeQuoteFromContent(firstDisclosureDocContent, firstDisclosureDocPath, revision, 1, 1),
+						{ kind: "rule", ruleId: "wave3-ai-disclosure", confidence: "static_medium" },
+					],
+				});
 				if (saved) wave3FindingIds.push(saved.findingId);
 			}
 
-			if (ext === ".html" || ext === ".htm" || relPath.toLowerCase() === "readme.md") {
-				hasDisclosureDoc = true;
-				if (!firstDisclosureDocPath) {
-					firstDisclosureDocPath = relPath;
-					firstDisclosureDocContent = content;
-				}
-				if (
-					/\bAI\b|AI[\s-]*(?:generated|assisted|创作|生成)|人工智能|智能生成|Generated by|RTS-Agent/i.test(content)
-				) {
-					hasAiDisclosureText = true;
-				}
+			const wave3Status: RedBlueCheckStatus = params.signal.aborted
+				? "cancelled"
+				: persisted.some((finding) => finding.source === "wave3" && finding.severity !== "P2")
+					? "failed"
+					: scannedTextFiles === 0
+						? "not_applicable"
+						: "passed";
+			const wave3Complete = wave3Status === "passed" || wave3Status === "failed" || wave3Status === "not_applicable";
+			emitCheckRun({
+				checkRunId: wave3CheckRunId,
+				conversationId,
+				reviewRunId,
+				round,
+				revision,
+				source: "wave3",
+				checkKey: "wave3:advisory-compliance",
+				title: "Wave 3 · 规范与占位符检查",
+				status: wave3Status,
+				cwdLabel: "staging-verify",
+				durationMs: Date.now() - wave3StartMs,
+				summary:
+					wave3Status === "cancelled"
+						? "规范检查已中止"
+						: wave3Status === "not_applicable"
+							? "本次无文档或代码文件需要规范检查"
+							: wave3FindingIds.length > 0
+								? `发现 ${wave3FindingIds.length} 项占位符或规范建议`
+								: `已检查 ${scannedTextFiles} 个文件，未发现占位符或合规问题`,
+				findingIds: wave3FindingIds,
+				startedAt: new Date(wave3StartMs).toISOString(),
+				completedAt: new Date().toISOString(),
+			});
+
+			const coverage = { wave1SyntaxComplete, wave1TestsExecuted, wave1TestsPassed, wave2aComplete, wave3Complete };
+			if (
+				params.cacheKey &&
+				params.artifactHash &&
+				!params.signal.aborted &&
+				checkRuns.every((run) => ["passed", "failed", "skipped", "not_applicable"].includes(run.status))
+			) {
+				const checks: DeterministicReceipt["checks"] = checkRuns.map((run) => ({
+					run,
+					checkId: run.checkRunId,
+					artifactHash: params.artifactHash!,
+					coveredFindingIds: run.findingIds,
+					outcome:
+						run.status === "passed" || run.status === "failed"
+							? run.status
+							: run.status === "not_applicable" || run.status === "skipped"
+								? "not-run"
+								: "unknown",
+				}));
+				this.deps.store.saveVerificationReceipt(
+					conversationId,
+					params.cacheKey,
+					JSON.stringify({ coverage, candidates: deterministicCandidates, checks }),
+				);
+			}
+			return coverage;
+		};
+		const deterministicCoverage = await runDeterministicChecks();
+		const runtimeRechecks = new Map<string, string>();
+		const runtimeSummaries: string[] = [];
+		const runtimeScreenshots: RuntimeScreenshot[] = [];
+		const webEntries = auditFiles.filter((f) => /\.(?:html?|svg)$/i.test(f));
+		let webPassed = true;
+		const stagedFiles =
+			webEntries.length && this.probe && !params.signal.aborted ? listFilesForVerify(verifyDir, true) : [];
+		for (const entryPath of webEntries) {
+			if (params.signal.aborted) break;
+			const runtimeHash = this.probe
+				? verificationDigest(
+						verifyDir,
+						verificationFiles(verifyDir, stagedFiles, [entryPath], "preview").files,
+						params.signal,
+					)
+				: "";
+			const openRuleIds = (params.existingOpenFindings ?? []).flatMap((f) =>
+				f.filePath === entryPath && f.ruleId?.startsWith("runtime-") ? [f.ruleId] : [],
+			);
+			const obs = await inspectBrowserEntry({
+				probe: this.probe,
+				store: this.deps.store,
+				directory: verifyDir,
+				entryPath,
+				artifactHash: runtimeHash || params.artifactHash || "",
+				conversationId,
+				revision,
+				round,
+				reviewRunId,
+				goal,
+				openRuleIds,
+				onStart: emitCheckRun,
+				signal: params.signal,
+			});
+			if (obs.loaded && !obs.reused) runtimeRechecks.set(entryPath.toLowerCase(), obs.run.checkRunId);
+			if (obs.run.status !== "passed") webPassed = false;
+			for (const issue of obs.issues) {
+				const finding = materializeCandidate({
+					...issue,
+					wave: 1,
+					source: "wave1",
+					filePath: entryPath,
+					checkRunId: obs.run.checkRunId,
+					evidenceRefs: obs.run.runtimeEvidence?.evidenceRefs,
+					verdict: "confirmed",
+				});
+				if (finding) obs.run.findingIds.push(finding.findingId);
+			}
+			emitCheckRun(obs.run);
+			if (obs.criticSummary) {
+				runtimeSummaries.push(obs.criticSummary);
+				runtimeScreenshots.push(...obs.screenshots);
 			}
 		}
-
-		const wave2aStatus: RedBlueCheckStatus = params.signal.aborted
-			? "cancelled"
-			: wave2aFindingIds.length > 0
-				? "failed"
-				: scannedTextFiles === 0
-					? "not_applicable"
-					: "passed";
-		const wave2aComplete =
-			wave2aStatus === "passed" || wave2aStatus === "failed" || wave2aStatus === "not_applicable";
-		emitCheckRun({
-			checkRunId: wave2aCheckRunId,
-			conversationId,
-			reviewRunId,
-			round,
-			revision,
-			source: "wave2a",
-			checkKey: "wave2a:security-rules",
-			title: "Wave 2A · 安全与注入静态规则",
-			status: wave2aStatus,
-			cwdLabel: "staging-verify",
-			durationMs: Date.now() - wave2aStartMs,
-			summary:
-				wave2aStatus === "cancelled"
-					? "静态安全扫描已中止"
-					: wave2aStatus === "not_applicable"
-						? "本次无文本代码文件可扫描"
-						: wave2aFindingIds.length > 0
-							? `发现 ${wave2aFindingIds.length} 项安全静态规则命中`
-							: `已扫描 ${scannedTextFiles} 个文件，未发现已知安全规则命中`,
-			findingIds: wave2aFindingIds,
-			startedAt: new Date(wave2aStartMs).toISOString(),
-			completedAt: new Date().toISOString(),
-		});
-
-		if (!params.signal.aborted && hasDisclosureDoc && !hasAiDisclosureText && firstDisclosureDocPath) {
-			const saved = materializeCandidate({
-				wave: 3,
-				source: "wave3",
-				severity: "P2",
-				ruleId: "wave3-ai-disclosure",
-				filePath: firstDisclosureDocPath,
-				lineStart: 1,
-				lineEnd: 1,
-				summary: `建议在交付文档补充 AI 生成声明 (${firstDisclosureDocPath})`,
-				evidence: "交付建议标注 AI 辅助生成说明。",
-				checkRunId: wave3CheckRunId,
-				verdict: "advisory",
-				evidenceRefs: [
-					buildCodeQuoteFromContent(firstDisclosureDocContent, firstDisclosureDocPath, revision, 1, 1),
-					{ kind: "rule", ruleId: "wave3-ai-disclosure", confidence: "static_medium" },
-				],
-			});
-			if (saved) wave3FindingIds.push(saved.findingId);
-		}
-
-		const wave3Status: RedBlueCheckStatus = params.signal.aborted
-			? "cancelled"
-			: wave3FindingIds.length > 0
-				? "failed"
-				: scannedTextFiles === 0
-					? "not_applicable"
-					: "passed";
-		const wave3Complete = wave3Status === "passed" || wave3Status === "failed" || wave3Status === "not_applicable";
-		emitCheckRun({
-			checkRunId: wave3CheckRunId,
-			conversationId,
-			reviewRunId,
-			round,
-			revision,
-			source: "wave3",
-			checkKey: "wave3:advisory-compliance",
-			title: "Wave 3 · 规范与占位符检查",
-			status: wave3Status,
-			cwdLabel: "staging-verify",
-			durationMs: Date.now() - wave3StartMs,
-			summary:
-				wave3Status === "cancelled"
-					? "规范检查已中止"
-					: wave3Status === "not_applicable"
-						? "本次无文档或代码文件需要规范检查"
-						: wave3FindingIds.length > 0
-							? `发现 ${wave3FindingIds.length} 项占位符或规范建议`
-							: `已检查 ${scannedTextFiles} 个文件，未发现占位符或合规问题`,
-			findingIds: wave3FindingIds,
-			startedAt: new Date(wave3StartMs).toISOString(),
-			completedAt: new Date().toISOString(),
-		});
+		const deterministicBlocker = persisted.some((f) => f.severity !== "P2");
+		const wave1Incomplete = checkRuns.some(
+			(r) => r.source === "wave1" && ["error", "timed_out", "cancelled"].includes(r.status),
+		);
 
 		// =========================================================================
 		// Wave 2B: Real LLM Red-Team Adversarial Critic (with strict evidence gate)
@@ -2165,6 +2471,9 @@ export class RedBlueArena {
 			redMember?.adapterType === "external-cli" ||
 			Boolean(redMember && this.deps.keyStore?.resolveApiKey(redMember.providerId));
 		const shouldRunCritic =
+			!deterministicBlocker &&
+			!wave1Incomplete &&
+			webPassed &&
 			!params.signal.aborted &&
 			params.enableLlmRedCritic !== false &&
 			deliverableList.length > 0 &&
@@ -2175,13 +2484,17 @@ export class RedBlueArena {
 			const skipStatus: RedBlueCheckStatus = params.signal.aborted ? "cancelled" : "skipped";
 			const skipReason = params.signal.aborted
 				? "任务已中止，未执行红方 LLM 审查"
-				: params.enableLlmRedCritic === false
-					? "红方 LLM 审查已关闭"
-					: deliverableList.length === 0
-						? "本次无文件修改内容，跳过红方 LLM 审查"
-						: !redMember
-							? "未配置红方 Critic 成员"
-							: "未检测到可用的红方模型 API 凭据，已跳过 LLM 审查（既有阻塞项不会自动清除）";
+				: deterministicBlocker
+					? "确定性检查已确认阻塞缺陷，请先修复再审查"
+					: !webPassed || wave1Incomplete
+						? "尚无通过的运行时或确定性验收证据，跳过模型审查"
+						: params.enableLlmRedCritic === false
+							? "红方 LLM 审查已关闭"
+							: deliverableList.length === 0
+								? "本次无文件修改内容，跳过红方 LLM 审查"
+								: !redMember
+									? "未配置红方 Critic 成员"
+									: "未检测到可用的红方模型 API 凭据，已跳过 LLM 审查（既有阻塞项不会自动清除）";
 			emitCheckRun({
 				checkRunId: wave2bCheckRunId,
 				conversationId,
@@ -2308,6 +2621,12 @@ export class RedBlueArena {
 				const inspectionQuestion = params.customAuditPrompt?.trim();
 				const criticPrompt = [
 					`Goal: ${goal}`,
+					...(runtimeSummaries.length
+						? [
+								"Only claim visual details visible in attached screenshots or explicitly measured in Chromium telemetry. Screenshot paths alone are not pixel observations.",
+							]
+						: []),
+					...runtimeSummaries.map((summary) => "[Chromium runtime evidence] " + summary),
 					roundGuidance,
 					detectiveFocusBlock,
 					`Audited files (${deliverableList.length}): ${deliverableList.join(", ") || "(none)"}`,
@@ -2357,6 +2676,7 @@ export class RedBlueArena {
 						...(params.mountRootPath ? { mountRootPath: params.mountRootPath } : {}),
 						thinkingLevel: params.criticThinkingLevel,
 						overridePrompt: criticPrompt,
+						runtimeScreenshots,
 						onUsage: (usage) => {
 							reportedUsage = true;
 							params.callbacks?.onCriticUsage?.(usage);
@@ -2399,7 +2719,7 @@ export class RedBlueArena {
 						let advisories = 0;
 
 						for (const item of parsed.findings) {
-							if (round > 1 && optimize && item.severity === "P2" && advisories >= 3) continue;
+							if (item.severity === "P2" && (!optimize || advisories >= 3)) continue;
 							const verified = verifyWave2bCandidate(verifyDir, item, auditFilesByLower, revision);
 							if (!verified) {
 								unverifiedDropped += 1;
@@ -2505,17 +2825,27 @@ export class RedBlueArena {
 			}
 		}
 
+		const verifiedBehaviorFindingIds = new Set<string>();
+		if (!params.receipt && deterministicCoverage.wave1TestsPassed) {
+			const commands = new Set(
+				checkRuns
+					.filter((run) => run.checkKey === "wave1:unit-tests" && run.status === "passed")
+					.map((run) => [run.command, ...(run.args ?? [])].join(" ")),
+			);
+			for (const prior of params.existingOpenFindings ?? []) {
+				const verifier = prior.verifierCmd ?? prior.suggestedVerifierCmd;
+				if (verifier && commands.has(verifier)) verifiedBehaviorFindingIds.add(prior.findingId);
+			}
+		}
 		const coverage: VerificationCoverage = {
+			runtimeRechecks,
+			verifiedBehaviorFindingIds,
 			revision,
 			round,
 			auditedFiles: new Set(auditFiles.map((f) => normalizeRelativeScope(f).toLowerCase())),
 			deletedFiles: new Set(deletedFiles.map((f) => normalizeRelativeScope(f).toLowerCase())),
-			wave1SyntaxComplete,
-			wave1TestsExecuted,
-			wave1TestsPassed,
-			wave2aComplete,
+			...deterministicCoverage,
 			wave2bComplete,
-			wave3Complete,
 			checkRunIdsBySource,
 			cancelled: params.signal.aborted,
 		};

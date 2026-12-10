@@ -137,7 +137,7 @@ describe("RedBlueArena 3-Wave Hybrid Verification & Blue Repair Loop", () => {
 					"}",
 					"export const leaked = 'sk-testsecretkey1234567890abcdef';",
 					"export const brokenEval = (s) => eval(s);",
-					"// TODO: remove Red Alert 3 easter egg before launch",
+					'const placeholder = "TODO"; // remove Red Alert 3 easter egg before launch',
 				].join("\n"),
 				"utf8",
 			);
@@ -166,32 +166,42 @@ describe("RedBlueArena 3-Wave Hybrid Verification & Blue Repair Loop", () => {
 				},
 			];
 
-			const res = await arena.verifyRevision({
-				campaign,
-				sectors,
-				verifyRoot: join(root, "verify"),
-				sessionsRoot: join(root, "sessions"),
-				agentDir: join(root, "agent"),
-				round: 1,
-				enableLlmRedCritic: true,
-				signal: new AbortController().signal,
-			});
+			const verify = (round: number) =>
+				arena.verifyRevision({
+					enableForbiddenIp: true,
+					includeOptimizations: true,
+					campaign,
+					sectors,
+					verifyRoot: join(root, "verify"),
+					sessionsRoot: join(root, "sessions"),
+					agentDir: join(root, "agent"),
+					round,
+					enableLlmRedCritic: true,
+					signal: new AbortController().signal,
+				});
+			{
+				const res = await verify(1);
 
+				expect(res.llmCriticUsed).toBe(false);
+				expect(
+					res.findings.some((f) => f.wave === 1 && f.severity === "P0" && f.filePath === "test/app.test.mjs"),
+				).toBe(true);
+				expect(
+					res.findings.some((f) => f.wave === 2 && f.severity === "P0" && f.summary.includes("Hardcoded secret")),
+				).toBe(true);
+				expect(res.findings.some((f) => f.wave === 2 && f.summary.includes("eval"))).toBe(true);
+				expect(res.findings.some((f) => f.wave === 3 && f.summary.includes("placeholder"))).toBe(true);
+				expect(
+					res.findings.some((f) => f.wave === 3 && f.severity === "P0" && f.summary.includes("trademark")),
+				).toBe(true);
+				expect(res.findings.some((f) => f.wave === 3 && f.severity === "P2")).toBe(true);
+			}
+			writeFileSync(join(ws, "test/app.test.mjs"), "import test from 'node:test'; test('smoke', () => {});");
+			writeFileSync(join(ws, "src/app.mjs"), "export function calc(a, b) {\n  return a / b;\n}");
+			const res = await verify(2);
 			expect(res.llmCriticUsed).toBe(true);
-			expect(
-				res.findings.some((f) => f.wave === 1 && f.severity === "P0" && f.filePath === "test/app.test.mjs"),
-			).toBe(true);
-			expect(
-				res.findings.some((f) => f.wave === 2 && f.severity === "P0" && f.summary.includes("Hardcoded secret")),
-			).toBe(true);
-			expect(res.findings.some((f) => f.wave === 2 && f.summary.includes("eval"))).toBe(true);
 			expect(res.findings.some((f) => f.wave === 2 && f.summary.includes("Unchecked division by zero"))).toBe(true);
 			expect(res.findings.some((f) => f.filePath === "src/does-not-exist.mjs")).toBe(false);
-			expect(res.findings.some((f) => f.wave === 3 && f.summary.includes("placeholder"))).toBe(true);
-			expect(res.findings.some((f) => f.wave === 3 && f.severity === "P0" && f.summary.includes("trademark"))).toBe(
-				true,
-			);
-			expect(res.findings.some((f) => f.wave === 3 && f.severity === "P2")).toBe(true);
 		} finally {
 			store.close();
 		}

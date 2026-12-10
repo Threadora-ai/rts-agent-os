@@ -38,12 +38,23 @@ export function formatTokPerSec(tps: number): string {
 	return `${tps.toFixed(1)} tok/s`;
 }
 
-export function formatCostWithCny(costUsd: number, cnyRate = 7.2): string {
-	if (!Number.isFinite(costUsd) || costUsd <= 0) return "";
+export function formatCostWithCny(
+	costUsd: number,
+	cnyRate = 7.2,
+	opts?: { hasTokens?: boolean; costStatus?: "priced" | "partial" | "unknown" },
+): string {
+	if (opts?.costStatus === "unknown") return "费率未知";
+	if (!Number.isFinite(costUsd) || costUsd <= 0) {
+		if (!opts?.hasTokens) return "";
+		if (opts?.costStatus === "priced") return "免费 (¥0)";
+		if (opts?.costStatus === "partial") return "¥0 · 含未知费率";
+		return "费率未知";
+	}
 	const cny = costUsd * cnyRate;
 	const cnyLabel = cny < 0.01 ? `≈¥${cny.toFixed(4)}` : `≈¥${cny.toFixed(2)}`;
 	const usdLabel = costUsd < 0.01 ? `$${costUsd.toFixed(4)}` : `$${costUsd.toFixed(3)}`;
-	return `${cnyLabel} (${usdLabel})`;
+	const base = `${cnyLabel} (${usdLabel})`;
+	return opts?.costStatus === "partial" ? `${base} · 含未知费率` : base;
 }
 
 export function formatRelativeTime(iso: string): string {

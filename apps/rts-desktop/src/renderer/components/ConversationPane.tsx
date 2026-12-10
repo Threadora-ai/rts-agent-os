@@ -46,6 +46,7 @@ import {
 	formatTokPerSec,
 	isDirectOpenAllowed,
 } from "../utils/format.ts";
+import { extractTurnToolFallbackFiles } from "../utils/artifact-scope.ts";
 import { buildAvailableModelCatalog, resolveSelectableThinkingLevels } from "../utils/model-resolver.ts";
 import { handleSpotlightMove } from "../utils/spotlight.ts";
 import { AskUserCard } from "./AskUserCard.tsx";
@@ -476,7 +477,7 @@ function TurnDeliveryCard({
 	const [showAllFiles, setShowAllFiles] = useState(false);
 
 	const filesList = delivery
-		? delivery.changedFiles
+		? (delivery.turnArtifacts ?? delivery.changedFiles)
 		: fallbackFiles.map((p) => ({
 				path: p,
 				action: "modified" as const,
@@ -1027,17 +1028,9 @@ function AssistantTurnBlock({
 		}
 	});
 
-	const touchedFiles: string[] = [];
-	const seenPaths = new Set<string>();
-	for (const tc of allTools) {
-		if ((tc.toolName === "write" || tc.toolName === "edit") && tc.status === "completed") {
-			const p = typeof tc.args.path === "string" ? tc.args.path.trim() : "";
-			if (p && !seenPaths.has(p.toLowerCase())) {
-				seenPaths.add(p.toLowerCase());
-				touchedFiles.push(p);
-			}
-		}
-	}
+	const touchedFiles = extractTurnToolFallbackFiles(allTools, thread.workingDir, thread.sandboxMode).map(
+		(f) => f.path,
+	);
 
 	let sumInput = 0;
 	let sumCacheRead = 0;
@@ -1302,7 +1295,24 @@ function AssistantTurnBlock({
 					<span>· 读缓存 {sumCacheRead.toLocaleString()}</span>
 					<span>· 新输入 {sumInput.toLocaleString()}</span>
 					<span>· 输出 {sumOutput.toLocaleString()}</span>
-					<span>· {formatCostWithCny(sumCost) || `$${sumCost.toFixed(4)}`}</span>
+					<span
+						title={
+							isLastTurn && thread.usage?.usageBreakdown
+								? [
+										`主模型: $${thread.usage.usageBreakdown.main.costUsd.toFixed(4)} (${thread.usage.usageBreakdown.main.totalTokens.toLocaleString()} tok)`,
+										`子代理: $${thread.usage.usageBreakdown.subagents.costUsd.toFixed(4)} (${thread.usage.usageBreakdown.subagents.totalTokens.toLocaleString()} tok)`,
+										`视觉桥接: $${thread.usage.usageBreakdown.visionBridge.costUsd.toFixed(4)} (${thread.usage.usageBreakdown.visionBridge.totalTokens.toLocaleString()} tok)`,
+										`红方审查: $${thread.usage.usageBreakdown.redCritic.costUsd.toFixed(4)} (${thread.usage.usageBreakdown.redCritic.totalTokens.toLocaleString()} tok)`,
+									].join(" | ")
+								: undefined
+						}
+					>
+						·{" "}
+						{formatCostWithCny(sumCost, 7.2, {
+							hasTokens: sumPrompt + sumOutput > 0,
+							costStatus: isLastTurn ? thread.usage?.costStatus : undefined,
+						}) || `$${sumCost.toFixed(4)}`}
+					</span>
 					<span className="usage-model">{modelLabel}</span>
 				</div>
 			)}
